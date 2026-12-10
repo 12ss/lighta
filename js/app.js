@@ -1,9 +1,12 @@
 // Light A — iPhone / web edition. Vanilla JS, no build step.
-import { Engine, defaultParams, clone, buildGeoCanvas, applyHeal, autoEnhance, skyMask, yccStats, PROFILES } from './engine.js';
+import { Engine, defaultParams, normParams, clone, buildGeoCanvas, applyHeal, autoEnhance, skyMask, yccStats, PROFILES } from './engine.js';
+import { FONTS, fontFamily, loadFont, addUserFont, userFonts, SWATCHES, newText, newImage, newShape, newDraw, compLayout, drawBackground, drawPhoto, drawLayers, renderLayer, layerSize, layerCorners, hitLayer, scaleLayer, applyWarp, hsv2hex, hex2hsv, STICKERS, SHAPES, shapePath } from './layers.js';
+import { inpaint, strokesMask } from './inpaint.js';
 import { Store, Settings } from './store.js';
 import { Magnific, canvasB64 } from './ai.js';
 import { PRESET_CATEGORIES } from './presets.js';
 import { PRO_SUFFIX, PROMPT_CATEGORIES } from './prompts.js';
+import { MI } from './icons.js';
 
 // ------------------------------------------------------------------ i18n / helpers
 const isAr = () => { const l = Settings.get('language'); return l === 'ar' || (l === 'system' && (navigator.language || '').startsWith('ar')); };
@@ -41,7 +44,7 @@ const P = {
   expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7', hq: 'M3 5h18v14H3zM8 9v6M8 12h3M11 9v6M15 9h2a2 2 0 010 6h-2z', layers: 'M12 2l10 6-10 6L2 8zM2 16l10 6 10-6', drop: 'M12 2.7l5.7 5.7a8 8 0 11-11.4 0z', share: 'M4 12v8h16v-8M12 3v13M7 8l5-5 5 5', history: 'M3 12a9 9 0 103-6.7L3 8M3 3v5h5M12 7v5l3 3',
   copy: 'M9 9h11v11H9zM5 15H4V4h11v1', paste: 'M9 4h6v3H9zM6 5H5v16h14V5h-1', reset: 'M3 12a9 9 0 109-9 9.7 9.7 0 00-6.7 2.7L3 8M3 3v5h5', help: 'M12 21a9 9 0 100-18 9 9 0 000 18zM9.1 9a3 3 0 015.8 1c0 2-3 3-3 3M12 17h.01', chart: 'M3 3v18h18M7 15l4-4 3 3 5-6', pick: 'M2 22l3-1 11-11-2-2L3 19zM14 4l3-3 6 6-3 3z',
 };
-const ic = (name) => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', 'icon'); s.innerHTML = `<path d="${P[name] || ''}"/>`; return s; };
+const ic = (name) => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); if (MI[name]) { s.setAttribute('class', 'icon mi'); s.innerHTML = MI[name]; } else { s.setAttribute('class', 'icon'); s.innerHTML = `<path d="${P[name] || ''}"/>`; } return s; };
 const fmt = (v, d = 0, signed = true) => { const s = d ? Math.abs(v).toFixed(d) : String(Math.round(Math.abs(v))); return signed && v > 1e-4 ? '+ ' + s : signed && v < -1e-4 ? '– ' + s : (v < 0 ? '-' : '') + s; };
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -60,6 +63,10 @@ const S = {
   tool: 'edit', tab: 'light', sheet: 1, selMask: null, overlay: true, brushSize: 35, brushErase: false, brushFlow: 100, healSize: 30,
   img: null, geo: null, geoKey: '', engine: null, segCanvas: null, segKey: '', hasSubject: false, peek: false, split: false, splitPos: 0.5,
   zoom: 1, ox: 0, oy: 0, preset: null, presetBase: null, presetAmt: 100, wbPick: false, busy: null, abort: null,
+  // creative mode
+  mode: 'edit', ctool: null, sel: null, ltab: null, assets: new Map(), comp: null, layersOpen: false, pickColor: null,
+  rm: { strokes: [], erase: false, size: 30 }, dcfg: { color: '#ffffff', size: 12, opacity: 100, hard: 85, erase: false }, wcfg: { mode: 'warp', size: 35, k: 50 },
+  geoBase: null, eraseCache: [], warpKey: '', warpSrc: null,
 };
 let app;
 
@@ -142,10 +149,10 @@ async function loadImage(blob) {
 }
 
 async function openSession(sess) {
-  S.session = sess; S.params = clone(sess.params); S.srcKey = sess.srcKey;
+  S.session = sess; S.params = normParams(clone(sess.params)); S.srcKey = sess.srcKey;
   sess.srcKeyOpen = sess.srcKey; sess.openParams = clone(sess.params);
   S.undo = []; S.redo = []; S.committed = snap();
-  S.tool = 'edit'; S.tab = 'light'; S.sheet = 1; S.selMask = null; S.zoom = 1; S.ox = 0; S.oy = 0; S.preset = null; S.presetBase = null;
+  S.tool = 'edit'; S.tab = 'light'; S.sheet = 1; S.selMask = null; S.mode = 'edit'; S.ctool = null; S.sel = null; S.rm.strokes = []; S.eraseCache = []; S.warpKey = ''; S.zoom = 1; S.ox = 0; S.oy = 0; S.preset = null; S.presetBase = null;
   S.editing = true; S.geoKey = ''; S.segKey = ''; S.segCanvas = null; S.hasSubject = false;
   renderEditor();
   await loadSource();
@@ -213,17 +220,39 @@ let rq = false;
 function requestRender() { if (rq) return; rq = true; requestAnimationFrame(() => { rq = false; doRender(); }); }
 function doRender() {
   if (!S.img || !S.engine) return;
-  const g = S.params.geometry;
-  const key = JSON.stringify([S.srcKey, g.rot90, g.flipH, g.flipV, g.straighten, S.params.heal, Settings.get('previewSize')]);
+  const g = S.params.geometry, P = S.params;
+  const key = JSON.stringify([S.srcKey, g.rot90, g.flipH, g.flipV, g.straighten, P.heal, Settings.get('previewSize')]);
   if (key !== S.geoKey) {
-    S.geo = applyHeal(buildGeoCanvas(S.img, g, Settings.get('previewSize')), S.params.heal);
-    S.engine.setSource(S.geo); S.geoKey = key;
-    S.engine.stats = yccStats(S.geo);
-    ensureSegmentation();
+    S.geoBase = applyHeal(buildGeoCanvas(S.img, g, Settings.get('previewSize')), P.heal);
+    S.geoKey = key; S.eraseCache = []; S.warpKey = '';
+    S.engine.stats = yccStats(S.geoBase);
+  }
+  const er = eraseStage(S.geoBase, P.erase, S.eraseCache, 560);
+  const wkey = S.geoKey + '|' + JSON.stringify(P.warp);
+  if (wkey !== S.warpKey || er !== S.warpSrc) {
+    S.geo = applyWarp(er, P.warp); S.warpKey = wkey; S.warpSrc = er;
+    S.engine.setSource(S.geo); ensureSegmentation();
   }
   const crop = S.tool === 'crop' ? { l: 0, t: 0, r: 1, b: 1 } : null;
-  S.engine.render(S.params, { crop, overlayId: S.tool === 'mask' && S.overlay ? S.selMask : null });
-  drawBefore(); layoutStage(); drawOverlay();
+  S.engine.render(P, { crop, overlayId: S.tool === 'mask' && S.overlay ? S.selMask : null });
+  layoutComp(); drawBefore(); layoutStage(); drawOverlay();
+}
+/** Object removal ops, each one content-aware filled on top of the previous result (cached). */
+function eraseStage(base, ops, cache, cap) {
+  let cur = base;
+  for (let i = 0; i < (ops || []).length; i++) {
+    const k = JSON.stringify(ops[i]);
+    if (cache[i] && cache[i].k === k && cache[i].src === cur) { cur = cache[i].c; continue; }
+    cache.length = i;
+    const W = cur.width, H = cur.height;
+    const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(cur, 0, 0);
+    const id = x.getImageData(0, 0, W, H);
+    inpaint(id.data, W, H, strokesMask(ops[i].strokes, W, H), cap);
+    x.putImageData(id, 0, 0);
+    cache[i] = { k, src: cur, c }; cur = c;
+  }
+  if (cache.length > (ops || []).length) cache.length = (ops || []).length;
+  return cur;
 }
 
 function ensureSegmentation() {
@@ -302,17 +331,20 @@ function segmentSubject() {
 function setSpin(on) { document.getElementById('spin')?.classList.toggle('on', on); }
 
 // ------------------------------------------------------------------ editor screen
-let vpEl, stageEl, beforeEl, overlayEl, sheetEl, panelWrap, panelEl, tabsEl, toolsEl;
+let vpEl, stageEl, beforeEl, overlayEl, sheetEl, panelWrap, panelEl, tabsEl, toolsEl, bgEl, layersEl, glEl, layersBtn, layersPanel;
 
 function renderEditor() {
   applyTheme(); applyLang();
   const canvas = h('canvas');
   try { S.engine = new Engine(canvas); } catch (e) { app.replaceChildren(h('div', { class: 'empty' }, 'WebGL2 is required: ' + e.message)); return; }
   S.geoKey = ''; S.segKey = '';
-  beforeEl = h('canvas', { class: 'before' });
-  stageEl = h('div', { class: 'stage' }, canvas, beforeEl);
+  beforeEl = h('canvas', { class: 'before' }); glEl = canvas; canvas.classList.add('photo');
+  bgEl = h('canvas', { class: 'bg' }); layersEl = h('canvas', { class: 'lay' });
+  stageEl = h('div', { class: 'stage' }, bgEl, canvas, beforeEl, layersEl);
   overlayEl = h('canvas', { class: 'overlay' });
-  vpEl = h('div', { class: 'viewport' }, stageEl, overlayEl);
+  layersBtn = h('button', { class: 'layersbtn', 'aria-label': t('Layers', 'الطبقات'), onclick: () => { S.layersOpen = !S.layersOpen; renderLayersPanel(); } }, ic('layers'));
+  layersPanel = h('div', { class: 'lpanel' });
+  vpEl = h('div', { class: 'viewport' }, stageEl, overlayEl, layersBtn, layersPanel);
   panelEl = h('div', { class: 'panel' });
   panelWrap = h('div', { class: 'panelwrap' }, panelEl);
   tabsEl = h('div', { class: 'tabs' });
@@ -330,7 +362,7 @@ function renderEditor() {
   app.replaceChildren(h('div', { class: 'screen editor' }, top, vpEl, sheetEl));
   setupSheet();
   setupGestures();
-  renderTools(); renderTabs(); refreshPanel(); updateUR();
+  renderTools(); renderTabs(); refreshPanel(); updateUR(); renderLayersPanel(); loadUserFonts().then(() => drawLayersPreview());
   new ResizeObserver(() => { layoutStage(); drawOverlay(); }).observe(vpEl);
   requestRender();
 }
@@ -350,7 +382,7 @@ function holdBtn(icon, label, onTap, { long, start, end } = {}) {
 function closeEditor() { commit(); saveNow(); Settings.set('lastParams', S.params); S.editing = false; S.engine?.gl.getExtension('WEBGL_lose_context')?.loseContext(); S.engine = null; S.img = null; renderHome(); }
 
 // ---------- panel: fixed height (~3 controls); its contents scroll inside. Tap the active tool to hide/show it.
-function sheetHeights() { return [0, S.tool === 'crop' ? 150 : S.tool === 'presets' || S.tool === 'ai' ? 178 : 160]; }
+function sheetHeights() { return [0, S.mode === 'creative' ? 168 : S.tool === 'crop' ? 150 : S.tool === 'presets' || S.tool === 'ai' ? 178 : 160]; }
 function applySheet() { panelWrap.style.height = sheetHeights()[S.sheet ? 1 : 0] + 'px'; }
 function setupSheet() {
   panelWrap.addEventListener('transitionend', () => { layoutStage(); drawOverlay(); });
@@ -359,10 +391,29 @@ function setupSheet() {
 
 // ---------- tool bar / tabs
 const TOOLS = [['presets', 'presets'], ['remove', 'heal'], ['retouch', 'face'], ['crop', 'crop'], ['edit', 'tune'], ['mask', 'mask', 1], ['ai', 'ai', 1]];
+const CTOOLS = [['text', 'text', 'Text', 'نص'], ['photo', 'addphoto', 'Add photo', 'إضافة صورة'], ['sticker', 'sticker', 'Sticker', 'ملصق'], ['shapes', 'shapes', 'Shape', 'شكل'], ['draw', 'draw', 'Draw', 'رسم'], ['canvas', 'canvas', 'Canvas', 'الإطار'], ['warp', 'warp', 'Warp', 'تشويه'], ['tools', 'tools', 'Tools', 'أدوات']];
 function renderTools() {
-  toolsEl.replaceChildren(...TOOLS.map(([id, icn, dot]) => h('button', { class: 'tool' + (S.tool === id ? ' on' : ''), onclick: () => selectTool(id) }, ic(icn), dot ? h('i', { class: 'dot' }) : null)));
+  const toggle = h('button', { class: 'tool mode' + (S.mode === 'creative' ? ' cr' : ''), 'aria-label': S.mode === 'edit' ? t('Creative tools', 'أدوات الإبداع') : t('Photo edit tools', 'أدوات تعديل الصورة'), onclick: () => setMode(S.mode === 'edit' ? 'creative' : 'edit') }, h('span', { class: 'mbub' }, ic(S.mode === 'edit' ? 'shapes' : 'tune')));
+  if (S.mode === 'edit') {
+    toolsEl.classList.remove('ctools');
+    toolsEl.replaceChildren(toggle, ...TOOLS.map(([id, icn, dot]) => h('button', { class: 'tool' + (S.tool === id ? ' on' : ''), onclick: () => selectTool(id) }, ic(icn), dot ? h('i', { class: 'dot' }) : null)));
+  } else {
+    toolsEl.classList.add('ctools');
+    toolsEl.replaceChildren(toggle, ...CTOOLS.map(([id, icn, en, ar]) => h('button', { class: 'tool lab' + (S.ctool === id ? ' on' : ''), onclick: () => selectCTool(id) }, ic(icn), h('span', {}, t(en, ar)))));
+  }
+  layersBtn.style.display = S.mode === 'creative' ? 'flex' : 'none';
+  if (S.mode !== 'creative') { S.layersOpen = false; renderLayersPanel(); }
+}
+function setMode(m) {
+  if (S.mode === m) return;
+  commit();
+  S.mode = m; S.sel = null; S.ltab = null;
+  if (m === 'creative') { if (S.tool === 'crop') { S.tool = 'edit'; } S.ctool = null; S.sheet = 1; }
+  else { S.ctool = null; }
+  renderTools(); renderTabs(); refreshPanel(); applySheet(); requestRender();
 }
 function selectTool(id) {
+  if (S.mode !== 'edit') { S.mode = 'edit'; S.sel = null; }
   if (S.tool === id) { S.sheet = S.sheet ? 0 : 1; applySheet(); return; }
   const wasCrop = S.tool === 'crop';
   if (S.tool === 'presets') { S.preset = null; S.presetBase = null; }
@@ -370,8 +421,97 @@ function selectTool(id) {
   if (id === 'crop' || wasCrop) { S.zoom = 1; S.ox = 0; S.oy = 0; commit(); }
   renderTools(); renderTabs(); refreshPanel(); applySheet(); requestRender();
 }
+function selectCTool(id) {
+  if (S.ctool === id && !S.sel) { S.sheet = S.sheet ? 0 : 1; applySheet(); return; }
+  S.ctool = id; S.sel = null; S.ltab = null; if (!S.sheet) S.sheet = 1;
+  if (id === 'text') { editText(null); }
+  else if (id === 'photo') { pickFile((f) => addPhotoLayer(f)); }
+  else if (id === 'draw') { const d = S.params.layers.findLast?.((l) => l.type === 'draw'); if (d) S.sel = d.id; }
+  renderTools(); renderTabs(); refreshPanel(); applySheet(); drawOverlay();
+}
+function selectLayer(id) {
+  S.sel = id; const Ly = selLayer();
+  if (Ly) { S.ctool = Ly.type === 'draw' ? 'draw' : 'layer'; S.ltab = S.ltab && LTABS[Ly.type]?.some((x) => x[0] === S.ltab) ? S.ltab : (LTABS[Ly.type]?.[0]?.[0] || null); if (!S.sheet) S.sheet = 1; }
+  else if (S.ctool === 'layer') { S.ctool = null; S.ltab = null; }
+  renderTools(); renderTabs(); refreshPanel(); applySheet(); drawOverlay(); if (S.layersOpen) renderLayersPanel();
+}
+function addLayer(Ly) { S.params.layers.push(Ly); commit(); drawLayersPreview(); selectLayer(Ly.id); }
+function deleteLayer(id) { S.params.layers = S.params.layers.filter((l) => l.id !== id); S.sel = null; commit(); drawLayersPreview(); selectLayer(null); }
+function updLayer(end = false) { drawLayersPreview(); drawOverlay(); if (end) commit(); }
+async function addPhotoLayer(file, replace = null) {
+  const key = 'asset_' + uid(); await Store.putBlob(key, file); S.session.blobs.push(key);
+  const img = await loadImage(file); S.assets.set(key, img);
+  const asp = img.height / img.width;
+  if (replace) { replace.asset = key; replace.aspect = asp; replace.orig = null; updLayer(true); refreshPanel(); return; }
+  const C = S.comp; const L = newImage(key, asp); const maxW = Math.min(0.6, 0.6 * C.H / (C.W * asp)); L.w = maxW;
+  addLayer(L);
+}
+document.fonts?.addEventListener?.('loadingdone', () => { if (S.editing) { drawLayersPreview(); drawOverlay(); } });
+async function ensureAssets() {
+  const keys = new Set(S.params.layers.filter((l) => l.type === 'image').map((l) => l.asset)); if (S.params.canvas.asset) keys.add(S.params.canvas.asset);
+  let n = 0;
+  for (const k of keys) if (k && !S.assets.has(k)) { const b = await Store.getBlob(k); if (b) { S.assets.set(k, await loadImage(b)); n++; } }
+  for (const Ly of S.params.layers) if (Ly.type === 'text') await loadFont(Ly.font);
+  if (n) requestRender();
+}
+async function loadUserFonts() {
+  for (const f of Settings.get('myFonts') || []) {
+    if (userFonts.has(f.id)) continue;
+    try { const b = await Store.getBlob('font_' + f.id); if (b) await addUserFont(f.id, f.name, await b.arrayBuffer()); } catch (e) { console.warn('font', e); }
+  }
+  await ensureAssets();
+}
+
+// ---------- layers panel (right side, like a layer stack)
+function renderLayersPanel() {
+  if (!layersPanel) return;
+  layersPanel.classList.toggle('open', S.layersOpen && S.mode === 'creative');
+  layersBtn?.classList.toggle('on', S.layersOpen);
+  if (!S.layersOpen) return;
+  const C = S.comp; if (!C) return;
+  const items = [...S.params.layers].reverse().map((Ly) => {
+    const c = h('canvas', { class: 'lthumb' }); const tw = 64, th = Math.round(64 * C.H / C.W); c.width = tw; c.height = th;
+    const x = c.getContext('2d'); x.scale(tw / C.W, th / C.H); renderLayer(x, { ...Ly, hidden: false }, C.W, C.H, S.assets);
+    const i = S.params.layers.indexOf(Ly);
+    return h('div', { class: 'litem' + (Ly.id === S.sel ? ' on' : ''), onclick: () => selectLayer(Ly.id === S.sel ? null : Ly.id) }, c,
+      h('div', { class: 'lacts' },
+        h('button', { onclick: (e) => { e.stopPropagation(); Ly.hidden = !Ly.hidden; updLayer(true); renderLayersPanel(); } }, ic(Ly.hidden ? 'eyeoff' : 'eye')),
+        h('button', { onclick: (e) => { e.stopPropagation(); Ly.locked = !Ly.locked; commit(); renderLayersPanel(); drawOverlay(); } }, ic(Ly.locked ? 'lock' : 'unlock')),
+        h('button', { disabled: i >= S.params.layers.length - 1, onclick: (e) => { e.stopPropagation(); moveLayer(Ly, 1); } }, ic('front')),
+        h('button', { disabled: i <= 0, onclick: (e) => { e.stopPropagation(); moveLayer(Ly, -1); } }, ic('backward'))));
+  });
+  const bgc = h('canvas', { class: 'lthumb' }); bgc.width = 64; bgc.height = Math.round(64 * C.H / C.W);
+  try { const x = bgc.getContext('2d'); x.drawImage(bgEl.style.display === 'block' ? bgEl : glEl, 0, 0, bgc.width, bgc.height); if (bgEl.style.display === 'block') x.drawImage(glEl, C.x / C.W * 64, C.y / C.H * bgc.height, C.w / C.W * 64, C.h / C.H * bgc.height); } catch {}
+  layersPanel.replaceChildren(h('div', { class: 'lhead' }, ic('layers'), t('Layers', 'الطبقات')), h('div', { class: 'llist' }, ...items,
+    h('div', { class: 'litem bgi', onclick: () => selectCTool('canvas') }, bgc, h('small', {}, t('Background', 'الخلفية')), h('div', { class: 'lacts' }, ic('lock')))));
+}
+function moveLayer(Ly, dir) {
+  const a = S.params.layers, i = a.indexOf(Ly), j = i + dir; if (j < 0 || j >= a.length) return;
+  a.splice(i, 1); a.splice(j, 0, Ly); updLayer(true); renderLayersPanel();
+}
+
 const TABS = [['light', 'light', 'Light', 'الإضاءة'], ['color', 'color', 'Color', 'اللون'], ['blur', 'blur', 'Blur', 'تمويه'], ['effects', 'effects', 'Effects', 'تأثيرات'], ['detail', 'detail', 'Detail', 'التفاصيل'], ['optics', 'optics', 'Optics', 'البصريات'], ['profile', 'profile', 'Profile', 'الملف']];
+const LTABS = {
+  text: [['edit', 'text', 'Edit', 'تعديل'], ['font', 'font', 'Font', 'الخط'], ['color', 'palette', 'Color', 'اللون'], ['highlight', 'highlight', 'Highlight', 'تظليل'], ['stroke', 'strokeT', 'Stroke', 'حدود'], ['spacing', 'spacing', 'Spacing', 'التباعد'], ['shadow', 'shadow', 'Shadow', 'ظل'], ['bend', 'bend', 'Bend', 'انحناء'], ['format', 'align', 'Format', 'تنسيق'], ['size', 'fsize', 'Size', 'الحجم'], ['opacity', 'opacity', 'Opacity', 'الشفافية'], ['blend', 'blend', 'Blend', 'دمج'], ['arrange', 'dup', 'Arrange', 'ترتيب']],
+  image: [['replace', 'replace', 'Replace', 'استبدال'], ['opacity', 'opacity', 'Opacity', 'الشفافية'], ['cutout', 'cut', 'Remove BG', 'إزالة الخلفية'], ['border', 'border', 'Border', 'إطار'], ['shadow', 'shadow', 'Shadow', 'ظل'], ['size', 'fsize', 'Size', 'الحجم'], ['blend', 'blend', 'Blend', 'دمج'], ['arrange', 'dup', 'Arrange', 'ترتيب']],
+  shape: [['shape', 'shapes', 'Shape', 'الشكل'], ['color', 'palette', 'Color', 'اللون'], ['outline', 'border', 'Outline', 'حدود'], ['shadow', 'shadow', 'Shadow', 'ظل'], ['size', 'fsize', 'Size', 'الحجم'], ['opacity', 'opacity', 'Opacity', 'الشفافية'], ['blend', 'blend', 'Blend', 'دمج'], ['arrange', 'dup', 'Arrange', 'ترتيب']],
+};
+const CTABS = { canvas: [['ratio', 'ratio', 'Ratio', 'النسبة'], ['bgcolor', 'palette', 'Color', 'اللون'], ['bg', 'wallpaper', 'Background', 'الخلفية'], ['bgimage', 'gallery', 'Image', 'صورة'], ['frame', 'border', 'Frame', 'الإطار']],
+  warp: [['warp', 'warp', 'Warp', 'تشويه'], ['swirlccw', 'swirlccw', 'Swirl ↺', 'دوامة ↺'], ['swirlcw', 'swirlcw', 'Swirl ↻', 'دوامة ↻'], ['squeeze', 'squeeze', 'Squeeze', 'ضغط'], ['inflate', 'inflate', 'Inflate', 'تضخيم'], ['restore', 'restore', 'Restore', 'استعادة']],
+  draw: [['brush', 'brush', 'Brush', 'فرشاة'], ['eraser', 'eraser', 'Eraser', 'ممحاة'], ['color', 'palette', 'Color', 'اللون'], ['opts', 'tune', 'Size', 'الحجم']] };
 function renderTabs() {
+  if (S.mode === 'creative') {
+    const Ly = selLayer();
+    let list = null, cur = null, onSel = null;
+    if (Ly && LTABS[Ly.type]) { list = LTABS[Ly.type]; cur = S.ltab; onSel = (id) => { if (S.ltab === id && S.sheet) S.sheet = 0; else { S.ltab = id; S.sheet = 1; } if (id === 'edit' && Ly.type === 'text') editText(Ly); if (id === 'replace') pickFile((f) => addPhotoLayer(f, Ly)); }; }
+    else if (S.ctool === 'canvas') { list = CTABS.canvas; cur = S.ctab || 'ratio'; onSel = (id) => { S.ctab = id; S.sheet = 1; if (id === 'bgimage') pickFile(async (f) => { const key = 'asset_' + uid(); await Store.putBlob(key, f); S.session.blobs.push(key); S.assets.set(key, await loadImage(f)); Object.assign(S.params.canvas, { bg: 'image', asset: key, ratio: S.params.canvas.ratio || 1 }); requestRender(); commit(); refreshPanel(); }); }; }
+    else if (S.ctool === 'warp') { list = CTABS.warp; cur = S.wcfg.mode; onSel = (id) => { S.wcfg.mode = id; S.sheet = 1; }; }
+    else if (S.ctool === 'draw') { list = CTABS.draw; cur = S.dtab || (S.dcfg.erase ? 'eraser' : 'brush'); onSel = (id) => { S.dtab = id; if (id === 'brush') S.dcfg.erase = false; if (id === 'eraser') S.dcfg.erase = true; S.sheet = 1; }; }
+    if (!list) { tabsEl.style.display = 'none'; return; }
+    tabsEl.style.display = '';
+    tabsEl.replaceChildren(...list.map(([id, icn, en, ar]) => h('button', { class: 'tab' + (cur === id ? ' on' : ''), onclick: () => { onSel(id); renderTabs(); refreshPanel(); applySheet(); } }, ic(icn), t(en, ar))));
+    return;
+  }
   if (S.tool !== 'edit') { tabsEl.style.display = 'none'; return; }
   tabsEl.style.display = '';
   tabsEl.replaceChildren(
@@ -387,7 +527,7 @@ function fitRect() {
   const r = vpEl.getBoundingClientRect();
   const pad = S.tool === 'crop' ? 22 : 6;
   const cw = r.width - pad * 2, ch = r.height - pad * 2;
-  const c = S.engine.canvas; const iw = c.width || 1, ih = c.height || 1;
+  const C = S.comp; const iw = (C ? C.W : S.engine.canvas.width) || 1, ih = (C ? C.H : S.engine.canvas.height) || 1;
   const f = Math.min(cw / iw, ch / ih);
   const dw = iw * f, dh = ih * f;
   return { W: r.width, H: r.height, dw, dh, left: (r.width - dw) / 2, top: (r.height - dh) / 2 };
@@ -408,16 +548,46 @@ function layoutStage() {
   stageEl.style.transform = `translate(${x}px, ${y}px) scale(${S.zoom})`;
   overlayEl.width = f.W * devicePixelRatio; overlayEl.height = f.H * devicePixelRatio;
 }
-/** screen point → output uv */
-function toUV(px, py) {
+/** screen point → composed-canvas uv */
+function toCompUV(px, py) {
   const f = fitRect(); const r = vpEl.getBoundingClientRect();
   const cx = f.W / 2, cy = f.H / 2;
   const x = (px - r.left - S.ox - cx) / S.zoom + cx, y = (py - r.top - S.oy - cy) / S.zoom + cy;
   return { u: (x - f.left) / f.dw, v: (y - f.top) / f.dh };
 }
-function fromUV(u, v) {
+function fromCompUV(u, v) {
   const f = fitRect(); const cx = f.W / 2, cy = f.H / 2;
   return { x: (f.left + u * f.dw - cx) * S.zoom + cx + S.ox, y: (f.top + v * f.dh - cy) * S.zoom + cy + S.oy };
+}
+/** screen point → photo (output) uv */
+function toUV(px, py) {
+  const q = toCompUV(px, py); const C = S.comp; if (!C) return q;
+  return { u: (q.u * C.W - C.x) / C.w, v: (q.v * C.H - C.y) / C.h };
+}
+function fromUV(u, v) { const C = S.comp; return C ? fromCompUV((C.x + u * C.w) / C.W, (C.y + v * C.h) / C.H) : fromCompUV(u, v); }
+/** on-screen size of the photo (not the whole composition) */
+function photoDisp() { const f = fitRect(); const C = S.comp; return C ? { dw: f.dw * C.w / C.W, dh: f.dh * C.h / C.H } : { dw: f.dw, dh: f.dh }; }
+/** Positions the photo inside the composition (canvas ratio / background) and redraws background + layers. */
+function layoutComp() {
+  const c = S.engine.canvas; const plain = S.tool === 'crop';
+  S.comp = compLayout(c.width, c.height, plain ? null : S.params.canvas);
+  const C = S.comp; const pct = (a, b) => (a / b * 100) + '%';
+  for (const el of [glEl, beforeEl]) { el.style.left = pct(C.x, C.W); el.style.top = pct(C.y, C.H); el.style.width = pct(C.w, C.W); el.style.height = pct(C.h, C.H); }
+  const rad = !plain && S.params.canvas.ratio && S.params.canvas.radius ? (S.params.canvas.radius / 100 * Math.min(C.w, C.h) / 2 / C.w * 100) + '% / ' + (S.params.canvas.radius / 100 * Math.min(C.w, C.h) / 2 / C.h * 100) + '%' : '0';
+  glEl.style.borderRadius = rad; beforeEl.style.borderRadius = rad;
+  const on = !plain && !!S.params.canvas.ratio;
+  bgEl.style.display = on ? 'block' : 'none';
+  if (on) { if (bgEl.width !== C.W || bgEl.height !== C.H) { bgEl.width = C.W; bgEl.height = C.H; } const x = bgEl.getContext('2d'); x.clearRect(0, 0, C.W, C.H); drawBackground(x, C, S.params.canvas, c, S.assets); }
+  drawLayersPreview();
+}
+function drawLayersPreview() {
+  if (!layersEl || !S.comp) return;
+  const C = S.comp; const show = S.tool !== 'crop' && S.params.layers.length > 0;
+  layersEl.style.display = show ? 'block' : 'none'; if (!show) return;
+  if (layersEl.width !== C.W || layersEl.height !== C.H) { layersEl.width = C.W; layersEl.height = C.H; }
+  const x = layersEl.getContext('2d'); x.clearRect(0, 0, C.W, C.H);
+  drawLayers(x, C.W, C.H, S.params.layers, S.assets);
+  if (S.layersOpen) renderLayersPanel();
 }
 function drawBefore() {
   if (!beforeEl || !S.geo) return;
@@ -450,7 +620,7 @@ function drawOverlay() {
   if (S.tool === 'mask' && m && m.type === 'radial') {
     const c0 = S.tool === 'crop' ? { l: 0, t: 0, r: 1, b: 1 } : S.params.geometry.crop;
     const u = (m.cx - c0.l) / (c0.r - c0.l), v = (m.cy - c0.t) / (c0.b - c0.t);
-    const p = fromUV(u, v); const rx = m.rx / (c0.r - c0.l) * f.dw * S.zoom, ry = m.ry * (S.geo.width / S.geo.height) / (c0.b - c0.t) * f.dh * S.zoom;
+    const pd = photoDisp(); const p = fromUV(u, v); const rx = m.rx / (c0.r - c0.l) * pd.dw * S.zoom, ry = m.ry * (S.geo.width / S.geo.height) / (c0.b - c0.t) * pd.dh * S.zoom;
     x.setLineDash([10, 7]); x.strokeStyle = '#fff'; x.lineWidth = 1.5; x.beginPath(); x.ellipse(p.x, p.y, rx, ry, 0, 0, 7); x.stroke(); x.setLineDash([]);
     x.fillStyle = '#1e7bf2'; x.beginPath(); x.arc(p.x, p.y, 9, 0, 7); x.fill(); x.strokeStyle = '#fff'; x.lineWidth = 2; x.stroke();
   }
@@ -458,17 +628,56 @@ function drawOverlay() {
     const c0 = S.params.geometry.crop; const p = fromUV((S.params.lensBlur.focusX - c0.l) / (c0.r - c0.l), (S.params.lensBlur.focusY - c0.t) / (c0.b - c0.t));
     x.strokeStyle = '#fff'; x.lineWidth = 2; x.beginPath(); x.arc(p.x, p.y, 14, 0, 7); x.stroke();
   }
-  if (healPath.length) {
-    const r = healRadiusOut() * f.dw * S.zoom;
-    x.strokeStyle = '#ff3b3066'; x.fillStyle = '#ff3b3066'; x.lineWidth = r * 2; x.lineCap = 'round'; x.lineJoin = 'round';
-    x.beginPath(); healPath.forEach((q, i) => { const p = fromUV(q.u, q.v); i ? x.lineTo(p.x, p.y) : x.moveTo(p.x, p.y); }); x.stroke();
-    if (healPath.length === 1) { const p = fromUV(healPath[0].u, healPath[0].v); x.beginPath(); x.arc(p.x, p.y, r, 0, 7); x.fill(); }
+  const pd = photoDisp();
+  if (S.tool === 'remove' && S.mode === 'edit' && S.rm.strokes.length) {
+    // pending removal area (red, like a selection)
+    const g = S.geo; const md = Math.min(g.width, g.height); const cr = S.params.geometry.crop;
+    const tmp = document.createElement('canvas'); tmp.width = overlayEl.width; tmp.height = overlayEl.height; const tx = tmp.getContext('2d'); tx.setTransform(d, 0, 0, d, 0, 0);
+    tx.lineCap = 'round'; tx.lineJoin = 'round'; tx.strokeStyle = '#ff2d2d'; tx.fillStyle = '#ff2d2d';
+    for (const st of S.rm.strokes) {
+      tx.globalCompositeOperation = st.erase ? 'destination-out' : 'source-over';
+      const rr = st.r * md / g.width / (cr.r - cr.l) * pd.dw * S.zoom; tx.lineWidth = rr * 2; tx.beginPath();
+      for (let i = 0; i < st.pts.length; i += 2) { const q = fromUV((st.pts[i] - cr.l) / (cr.r - cr.l), (st.pts[i + 1] - cr.t) / (cr.b - cr.t)); i ? tx.lineTo(q.x, q.y) : tx.moveTo(q.x, q.y); }
+      if (st.pts.length === 2) { const q = fromUV((st.pts[0] - cr.l) / (cr.r - cr.l), (st.pts[1] - cr.t) / (cr.b - cr.t)); tx.arc(q.x, q.y, rr, 0, 7); tx.fill(); } else tx.stroke();
+    }
+    x.save(); x.setTransform(1, 0, 0, 1, 0, 0); x.globalAlpha = 0.5; x.drawImage(tmp, 0, 0); x.restore();
   }
+  if (S.mode === 'creative' && S.tool !== 'crop') drawSelection(x);
   if (cursor) {
-    const r = Math.max(4, (S.tool === 'remove' ? healRadiusOut() : brushRadiusOut()) * f.dw * S.zoom);
+    const r = Math.max(4, cursorRadius());
     x.strokeStyle = '#000a'; x.lineWidth = 3; x.beginPath(); x.arc(cursor.x, cursor.y, r, 0, 7); x.stroke();
     x.strokeStyle = '#fff'; x.lineWidth = 1.5; x.beginPath(); x.arc(cursor.x, cursor.y, r, 0, 7); x.stroke();
+    x.beginPath(); x.moveTo(cursor.x - 5, cursor.y); x.lineTo(cursor.x + 5, cursor.y); x.moveTo(cursor.x, cursor.y - 5); x.lineTo(cursor.x, cursor.y + 5); x.stroke();
   }
+}
+function cursorRadius() {
+  const pd = photoDisp(), f = fitRect();
+  if (S.mode === 'creative' && S.ctool === 'draw') return S.dcfg.size / 100 * 0.1 * f.dw * S.zoom / 2;
+  if (S.mode === 'creative' && S.ctool === 'warp') { const g = S.geo, cr = S.params.geometry.crop; return S.wcfg.size / 100 * 0.3 * Math.min(g.width, g.height) / g.width / (cr.r - cr.l) * pd.dw * S.zoom; }
+  if (S.tool === 'remove') return rmRadiusPx() / S.engine.canvas.width * pd.dw * S.zoom;
+  return brushRadiusOut() * pd.dw * S.zoom;
+}
+const selLayer = () => S.params.layers.find((l) => l.id === S.sel);
+/** selection box + handles (delete / rotate / scale) */
+function handlePts() {
+  const Ly = selLayer(); if (!Ly || Ly.type === 'draw' || !S.comp) return null;
+  const C = S.comp; const cs = layerCorners(Ly, C.W, C.H, S.assets).map(([a, b]) => fromCompUV(a / C.W, b / C.H));
+  return { cs, del: cs[0], rot: cs[1], scale: cs[2], Ly };
+}
+function drawSelection(x) {
+  const hp = handlePts(); if (!hp) return;
+  const { cs } = hp;
+  x.strokeStyle = '#ffffffcc'; x.lineWidth = 1.2; x.setLineDash([5, 4]); x.beginPath(); cs.forEach((p, i) => (i ? x.lineTo(p.x, p.y) : x.moveTo(p.x, p.y))); x.closePath(); x.stroke(); x.setLineDash([]);
+  const knob = (p, icon) => {
+    x.fillStyle = '#fff'; x.shadowColor = '#0006'; x.shadowBlur = 4; x.beginPath(); x.arc(p.x, p.y, 13, 0, 7); x.fill(); x.shadowBlur = 0;
+    x.strokeStyle = '#111'; x.lineWidth = 1.8; x.lineCap = 'round'; x.beginPath();
+    if (icon === 'x') { x.moveTo(p.x - 4.5, p.y - 4.5); x.lineTo(p.x + 4.5, p.y + 4.5); x.moveTo(p.x + 4.5, p.y - 4.5); x.lineTo(p.x - 4.5, p.y + 4.5); }
+    else if (icon === 'r') { x.arc(p.x, p.y, 5.5, -2.2, 2.6); x.moveTo(p.x + 5.6, p.y - 3.2); x.lineTo(p.x + 5.4, p.y + 1); }
+    else { x.moveTo(p.x - 5, p.y - 5); x.lineTo(p.x + 5, p.y + 5); x.moveTo(p.x - 5, p.y - 5); x.lineTo(p.x - 5, p.y - 1); x.moveTo(p.x - 5, p.y - 5); x.lineTo(p.x - 1, p.y - 5); x.moveTo(p.x + 5, p.y + 5); x.lineTo(p.x + 5, p.y + 1); x.moveTo(p.x + 5, p.y + 5); x.lineTo(p.x + 1, p.y + 5); }
+    x.stroke();
+  };
+  if (!hp.Ly.locked) { knob(hp.del, 'x'); knob(hp.rot, 'r'); knob(hp.scale, 's'); }
+  else { x.fillStyle = '#fff'; x.beginPath(); x.arc(hp.del.x, hp.del.y, 11, 0, 7); x.fill(); x.fillStyle = '#111'; x.fillRect(hp.del.x - 4, hp.del.y - 1, 8, 6); x.strokeStyle = '#111'; x.lineWidth = 1.6; x.beginPath(); x.arc(hp.del.x, hp.del.y - 2, 3, Math.PI, 0); x.stroke(); }
 }
 function label(x, s, cx, cy) {
   x.font = '13px -apple-system, sans-serif'; const w = x.measureText(s).width + 20;
@@ -489,31 +698,54 @@ function drawCrop(x, f) {
 }
 
 // ---------- gestures
-const isPainting = () => S.tool === 'remove' || (S.tool === 'mask' && selMask()?.type === 'brush');
+const isPainting = () => (S.mode === 'edit' && (S.tool === 'remove' || (S.tool === 'mask' && selMask()?.type === 'brush'))) || (S.mode === 'creative' && S.tool !== 'crop' && (S.ctool === 'draw' || S.ctool === 'warp'));
 function brushRadiusOut() { const c = S.engine.canvas; return (S.brushSize / 100 * 0.12 * Math.min(c.width, c.height) + 1.5) / c.width; }
-function healRadiusOut() { const c = S.engine.canvas; return (S.healSize / 100 * 0.08 * Math.min(c.width, c.height) + 2) / c.width; }
+function rmRadiusPx() { const c = S.engine.canvas; return S.rm.size / 100 * 0.1 * Math.min(c.width, c.height) + 2; }
 function toCanvasUV(u, v) { const c = S.tool === 'crop' ? { l: 0, t: 0, r: 1, b: 1 } : S.params.geometry.crop; return [c.l + u * (c.r - c.l), c.t + v * (c.b - c.t)]; }
 
 function setupGestures() {
   const pts = new Map();
   let lastPt = { x: 0, y: 0 };
-  let mode = 0, down = null, holdT = null, lastTap = 0, lastTapPos = null, pinch = null, tapT = null, multi = false, crop = null;
+  let mode = 0, down = null, holdT = null, lastTap = 0, lastTapPos = null, pinch = null, tapT = null, multi = false, crop = null, lay = null, dabT = null;
   const slop = 8;
+  const local = (e) => { const r = vpEl.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   vpEl.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.lpanel, .layersbtn')) return;
     vpEl.setPointerCapture(e.pointerId);
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pts.size === 1) {
-      mode = 0; multi = false; down = { x: e.clientX, y: e.clientY, uv: toUV(e.clientX, e.clientY) }; lastPt = { x: e.clientX, y: e.clientY };
+      mode = 0; multi = false; lay = null; down = { x: e.clientX, y: e.clientY, uv: toUV(e.clientX, e.clientY), cuv: toCompUV(e.clientX, e.clientY) }; lastPt = { x: e.clientX, y: e.clientY };
       if (S.tool === 'crop') { crop = cropStart(e.clientX, e.clientY); mode = crop ? 7 : 0; return; }
       clearTimeout(holdT);
-      if (!isPainting() && Settings.get('holdToCompare') && !S.split) holdT = setTimeout(() => { if (mode === 0) { mode = 5; S.hold = true; drawBefore(); } }, 260);
-      if (isPainting()) { cursor = { x: e.clientX - vpEl.getBoundingClientRect().left, y: e.clientY - vpEl.getBoundingClientRect().top }; drawOverlay(); }
+      if (S.pickColor) return;
+      if (S.mode === 'creative' && !isPainting()) {
+        const L0 = local(e); const hp = handlePts();
+        if (hp && !hp.Ly.locked) {
+          const near = (p) => Math.hypot(p.x - L0.x, p.y - L0.y) < 22;
+          const c = fromCompUV(hp.Ly.x, hp.Ly.y);
+          if (near(hp.del)) { mode = 10; return; }
+          if (near(hp.scale) || near(hp.rot)) { mode = near(hp.scale) ? 11 : 12; lay = { L: hp.Ly, c, d0: Math.hypot(L0.x - c.x, L0.y - c.y), a0: Math.atan2(L0.y - c.y, L0.x - c.x), rot0: hp.Ly.rot || 0, snap: JSON.stringify(hp.Ly) }; return; }
+        }
+        const C = S.comp; const px = down.cuv.u * C.W, py = down.cuv.v * C.H;
+        const sl = selLayer(); const slopPx = 12 * C.W / fitRect().dw / S.zoom;
+        let hit = sl && hitLayer(sl, C.W, C.H, px, py, S.assets, slopPx) ? sl : null;
+        if (!hit) for (let i = S.params.layers.length - 1; i >= 0; i--) { const Ly = S.params.layers[i]; if (hitLayer(Ly, C.W, C.H, px, py, S.assets, slopPx)) { hit = Ly; break; } }
+        if (hit) { lay = { L: hit, x0: hit.x, y0: hit.y, sel: hit.id !== S.sel }; if (hit.id !== S.sel) selectLayer(hit.id); mode = 13; return; }
+      }
+      if (!isPainting() && Settings.get('holdToCompare') && !S.split && S.mode === 'edit') holdT = setTimeout(() => { if (mode === 0) { mode = 5; S.hold = true; drawBefore(); } }, 260);
+      if (isPainting()) { cursor = local(e); drawOverlay(); }
     } else if (pts.size === 2 && S.tool !== 'crop') {
-      clearTimeout(holdT);
+      clearTimeout(holdT); clearInterval(dabT);
       if (mode === 1) endPaint(false);
       if (mode === 5) { S.hold = false; drawBefore(); }
-      mode = 3; multi = true; cursor = null;
       const [a, b] = [...pts.values()];
+      const Ly = selLayer();
+      if (S.mode === 'creative' && Ly && !Ly.locked && Ly.type !== 'draw' && (mode === 13 || mode === 0)) {
+        mode = 14; multi = true; cursor = null;
+        pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), a: Math.atan2(b.y - a.y, b.x - a.x), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, L: JSON.parse(JSON.stringify(Ly)) };
+        return;
+      }
+      mode = 3; multi = true; cursor = null;
       pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, z: S.zoom, ox: S.ox, oy: S.oy };
     }
   });
@@ -522,24 +754,49 @@ function setupGestures() {
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     const r = vpEl.getBoundingClientRect();
     if (mode === 7) { cropMove(crop, e.clientX, e.clientY); return; }
+    if (mode === 14 && pts.size >= 2) {
+      const [a, b] = [...pts.values()]; const Ly = selLayer(); if (!Ly) return;
+      const d = Math.hypot(a.x - b.x, a.y - b.y), an = Math.atan2(b.y - a.y, b.x - a.x);
+      const f = fitRect();
+      Object.assign(Ly, JSON.parse(JSON.stringify(pinch.L)));
+      scaleLayer(Ly, d / pinch.d); Ly.rot = snapAngle(pinch.L.rot + (an - pinch.a) * 180 / Math.PI);
+      Ly.x = pinch.L.x + ((a.x + b.x) / 2 - pinch.cx) / (f.dw * S.zoom); Ly.y = pinch.L.y + ((a.y + b.y) / 2 - pinch.cy) / (f.dh * S.zoom);
+      drawLayersPreview(); drawOverlay(); return;
+    }
     if (mode === 3 && pts.size >= 2) {
       const [a, b] = [...pts.values()];
       const d = Math.hypot(a.x - b.x, a.y - b.y), cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
       const nz = Math.max(1, Math.min(10, pinch.z * d / pinch.d)), k = nz / pinch.z;
       const W2 = r.width / 2, H2 = r.height / 2;
-      // keep the pinch centre anchored, plus follow its movement
       S.ox = (pinch.cx - r.left - W2) - (pinch.cx - r.left - W2 - pinch.ox) * k + (cx - pinch.cx);
       S.oy = (pinch.cy - r.top - H2) - (pinch.cy - r.top - H2 - pinch.oy) * k + (cy - pinch.cy);
       S.zoom = nz; clampPan(); layoutStage(); drawOverlay(); return;
     }
+    if (mode === 11 || mode === 12) {
+      const L0 = local(e); const Ly = lay.L; const c = lay.c;
+      const d = Math.hypot(L0.x - c.x, L0.y - c.y), an = Math.atan2(L0.y - c.y, L0.x - c.x);
+      Object.assign(Ly, JSON.parse(lay.snap));
+      if (mode === 11) scaleLayer(Ly, d / Math.max(4, lay.d0));
+      Ly.rot = snapAngle(lay.rot0 + (an - lay.a0) * 180 / Math.PI);
+      drawLayersPreview(); drawOverlay(); return;
+    }
     const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y) > slop;
+    if (mode === 13) {
+      if (!moved && !lay.moving) return;
+      lay.moving = true; if (lay.L.locked) return;
+      const q = toCompUV(e.clientX, e.clientY);
+      let nx = lay.x0 + (q.u - down.cuv.u), ny = lay.y0 + (q.v - down.cuv.v);
+      if (Math.abs(nx - 0.5) < 0.012) nx = 0.5; if (Math.abs(ny - 0.5) < 0.012) ny = 0.5; // snap to centre
+      lay.L.x = nx; lay.L.y = ny; S.guide = { x: nx === 0.5, y: ny === 0.5 };
+      drawLayersPreview(); drawOverlay(); return;
+    }
     if (mode === 0 && moved && !multi) {
       clearTimeout(holdT);
-      if (isPainting()) { mode = 1; startPaint(down.uv); }
+      if (isPainting()) { mode = 1; startPaint(down); }
       else if (S.split) mode = 4; else if (S.zoom > 1.01) mode = 2; else mode = 6;
     }
-    if (isPainting()) cursor = { x: e.clientX - r.left, y: e.clientY - r.top };
-    if (mode === 1) { movePaint(toUV(e.clientX, e.clientY)); }
+    if (isPainting()) cursor = local(e);
+    if (mode === 1) { movePaint({ uv: toUV(e.clientX, e.clientY), cuv: toCompUV(e.clientX, e.clientY) }); }
     else if (mode === 2) { S.ox += e.clientX - lastPt.x; S.oy += e.clientY - lastPt.y; clampPan(); layoutStage(); drawOverlay(); }
     else if (mode === 4) { S.splitPos = Math.max(0, Math.min(1, toUV(e.clientX, e.clientY).u)); drawBefore(); }
     if (isPainting()) drawOverlay();
@@ -548,16 +805,27 @@ function setupGestures() {
   const up = (e) => {
     if (!pts.has(e.pointerId)) return;
     pts.delete(e.pointerId);
-    if (pts.size > 0) { if (mode === 3 && pts.size === 1) { mode = 8; } return; }
-    clearTimeout(holdT);
-    const wasMode = mode; mode = 0; cursor = null;
+    if (pts.size > 0) { if ((mode === 3 || mode === 14) && pts.size === 1) { mode = mode === 14 ? 15 : 8; } return; }
+    clearTimeout(holdT); clearInterval(dabT);
+    const wasMode = mode; mode = 0; cursor = null; S.guide = null;
     if (wasMode === 7) { commit(); return; }
     if (wasMode === 5) { S.hold = false; drawBefore(); return; }
     if (wasMode === 1) { endPaint(true); drawOverlay(); return; }
+    if (wasMode === 10) { deleteLayer(S.sel); return; }
+    if (wasMode === 11 || wasMode === 12 || wasMode === 14 || wasMode === 15) { commit(); refreshPanel(); drawOverlay(); return; }
+    if (wasMode === 13) {
+      if (lay.moving) { commit(); drawOverlay(); return; }
+      // tap on a layer: double-tap text → edit
+      const now = Date.now();
+      if (!lay.sel && lay.L.type === 'text' && now - lastTap < 350) { lastTap = 0; editText(lay.L); return; }
+      lastTap = now; drawOverlay(); return;
+    }
     if (wasMode !== 0 || multi || e.type === 'pointercancel') { drawOverlay(); return; }
     // tap
     const { u, v } = down.uv; const inside = u >= 0 && u <= 1 && v >= 0 && v <= 1;
-    if (isPainting()) { if (inside) { if (S.tool === 'remove') addHealPath([down.uv]); else { startPaint(down.uv); endPaint(true); } } drawOverlay(); return; }
+    if (S.pickColor) { const cb = S.pickColor; S.pickColor = null; cb(sampleComposite(down.cuv.u, down.cuv.v)); return; }
+    if (isPainting()) { if (inside || S.mode === 'creative') { startPaint(down); endPaint(true); } drawOverlay(); return; }
+    if (S.mode === 'creative' && S.sel) { selectLayer(null); }
     const now = Date.now();
     if (now - lastTap < 300 && lastTapPos && Math.hypot(down.x - lastTapPos.x, down.y - lastTapPos.y) < 40) {
       clearTimeout(tapT); lastTap = 0;
@@ -567,53 +835,87 @@ function setupGestures() {
     }
     lastTap = now; lastTapPos = { x: down.x, y: down.y };
     clearTimeout(tapT);
-    if (inside) tapT = setTimeout(() => tapImage(u, v), S.wbPick ? 0 : 280);
+    if (inside && S.mode === 'edit') tapT = setTimeout(() => tapImage(u, v), S.wbPick ? 0 : 280);
   };
   vpEl.addEventListener('pointerup', up); vpEl.addEventListener('pointercancel', up);
   vpEl.addEventListener('contextmenu', (e) => e.preventDefault());
+  // swirl / squeeze / inflate keep working while the finger rests
+  vpEl.addEventListener('pointerdown', () => { clearInterval(dabT); if (S.mode === 'creative' && S.ctool === 'warp' && S.wcfg.mode !== 'warp') dabT = setInterval(() => { if (mode === 1) { const op = S.params.warp.at(-1); if (op && op.pts.length < 4000) { op.pts.push(op.pts.at(-2), op.pts.at(-1)); requestRender(); } } }, 70); });
 }
+const snapAngle = (a) => { a = ((a % 360) + 540) % 360 - 180; for (const s of [-180, -90, 0, 90, 180]) if (Math.abs(a - s) < 4) return s; return a; };
 function animateZoom(z, ox, oy) {
   const z0 = S.zoom, x0 = S.ox, y0 = S.oy, t0 = performance.now();
   const step = (now) => { const k = Math.min(1, (now - t0) / 240), e = 1 - Math.pow(1 - k, 3); S.zoom = z0 + (z - z0) * e; S.ox = x0 + (ox - x0) * e; S.oy = y0 + (oy - y0) * e; if (k >= 1) clampPan(); layoutStage(); drawOverlay(); if (k < 1) requestAnimationFrame(step); };
   requestAnimationFrame(step);
 }
 
-// painting
-function startPaint(uv) {
-  if (S.tool === 'remove') { healPath = [uv]; return; }
+// painting (mask brush, remove brush, drawing layer, warp)
+function startPaint(pt) {
+  const uv = pt.uv;
+  if (S.mode === 'creative' && S.ctool === 'draw') {
+    let Ly = selLayer(); if (!Ly || Ly.type !== 'draw') { Ly = S.params.layers.findLast?.((l) => l.type === 'draw' && !l.hidden) || null; if (!Ly) { Ly = newDraw(); S.params.layers.push(Ly); } S.sel = Ly.id; }
+    const d = S.dcfg; Ly.strokes.push({ pts: [pt.cuv.u, pt.cuv.v], color: d.color, size: d.size / 100 * 0.1, opacity: d.opacity, hard: d.hard, erase: d.erase });
+    drawLayersPreview(); return;
+  }
+  if (S.mode === 'creative' && S.ctool === 'warp') {
+    const [gu, gv] = toCanvasUV(uv.u, uv.v);
+    S.params.warp.push({ mode: S.wcfg.mode, pts: [gu, gv], r: S.wcfg.size / 100 * 0.3, k: S.wcfg.k }); requestRender(); return;
+  }
+  if (S.tool === 'remove') {
+    const [gu, gv] = toCanvasUV(uv.u, uv.v); const g = S.geo;
+    S.rm.strokes.push({ pts: [gu, gv], r: rmRadiusPx() / Math.min(g.width, g.height), erase: S.rm.erase }); drawOverlay(); refreshPanelSoon(); return;
+  }
   const m = selMask(); if (!m) return;
   const [x, y] = toCanvasUV(uv.u, uv.v);
   const c = S.params.geometry.crop;
   m.strokes.push({ pts: [x, y], size: brushRadiusOut() * (c.r - c.l), erase: S.brushErase, flow: S.brushFlow / 100 });
   requestRender();
 }
-function movePaint(uv) {
-  if (S.tool === 'remove') { const l = healPath.at(-1); if (!l || Math.hypot(uv.u - l.u, uv.v - l.v) > 0.004) healPath.push(uv); return; }
+function movePaint(pt) {
+  const uv = pt.uv;
+  if (S.mode === 'creative' && S.ctool === 'draw') {
+    const s = selLayer()?.strokes?.at(-1); if (!s) return; const n = s.pts.length;
+    if (Math.hypot((pt.cuv.u - s.pts[n - 2]) * S.comp.W, (pt.cuv.v - s.pts[n - 1]) * S.comp.H) < 1.5) return;
+    s.pts.push(pt.cuv.u, pt.cuv.v); drawLayersPreview(); return;
+  }
+  if (S.mode === 'creative' && S.ctool === 'warp') {
+    const op = S.params.warp.at(-1); if (!op) return; const [gu, gv] = toCanvasUV(uv.u, uv.v); const n = op.pts.length;
+    if (Math.hypot(gu - op.pts[n - 2], gv - op.pts[n - 1]) < op.r * 0.04) return;
+    op.pts.push(gu, gv); requestRender(); return;
+  }
+  if (S.tool === 'remove') {
+    const st = S.rm.strokes.at(-1); if (!st) return; const [gu, gv] = toCanvasUV(uv.u, uv.v); const n = st.pts.length;
+    if (Math.hypot(gu - st.pts[n - 2], gv - st.pts[n - 1]) < st.r * 0.25) return;
+    st.pts.push(gu, gv); return;
+  }
   const m = selMask(); const s = m?.strokes.at(-1); if (!s) return;
   const [x, y] = toCanvasUV(uv.u, uv.v); const n = s.pts.length;
   if (Math.hypot(x - s.pts[n - 2], y - s.pts[n - 1]) < s.size * 0.25) return;
   s.pts.push(x, y); requestRender();
 }
 function endPaint(keep) {
-  if (S.tool === 'remove') { const p = healPath; healPath = []; if (keep) addHealPath(p); drawOverlay(); return; }
+  if (S.tool === 'remove' && S.mode === 'edit') { drawOverlay(); refreshPanel(); return; }
   commit(); refreshPanel();
 }
-function addHealPath(path) {
-  if (!path.length) return;
-  const c = S.params.geometry.crop; const g = S.params.geometry;
-  const rOut = healRadiusOut(); const step = rOut * 0.9;
-  const spots = []; let last = null;
-  path.forEach((q, i) => {
-    if (last && Math.hypot(q.u - last.u, (q.v - last.v) * S.engine.canvas.height / S.engine.canvas.width) < step && i < path.length - 1) return;
-    last = q;
-    const [cu, cv] = toCanvasUV(q.u, q.v);
-    // canvas uv → source uv is identity for heal: we heal on the geometry canvas, so store canvas coords
-    const md = Math.min(S.geo.width, S.geo.height);
-    spots.push({ x: cu, y: cv, r: rOut * S.engine.canvas.width / md });
-  });
-  // heal spots live in geometry-canvas space; geometry changes reset them (like a re-crop does on desktop apps)
-  S.params.heal = [...S.params.heal, ...spots.slice(0, 60)];
-  requestRender(); commit();
+let rpT = null; function refreshPanelSoon() { clearTimeout(rpT); rpT = setTimeout(refreshPanel, 60); }
+/** Runs content-aware fill on the painted area. */
+async function applyRemove() {
+  if (!S.rm.strokes.length) return;
+  setSpin(true); const b = busy(t('Removing object…', 'جارٍ إزالة العنصر…'));
+  await sleep(40);
+  try {
+    S.params.erase.push({ strokes: S.rm.strokes }); S.rm.strokes = [];
+    doRender(); commit();
+  } finally { b.close(); setSpin(false); refreshPanel(); drawOverlay(); }
+}
+/** Colour of the composed preview at a composition uv. */
+function sampleComposite(u, v) {
+  doRender();
+  const C = S.comp; const c = document.createElement('canvas'); c.width = C.W; c.height = C.H; const x = c.getContext('2d', { willReadFrequently: true });
+  if (S.params.canvas.ratio) drawBackground(x, C, S.params.canvas, S.engine.canvas, S.assets);
+  x.drawImage(S.engine.canvas, C.x, C.y, C.w, C.h); x.drawImage(layersEl, 0, 0);
+  const d = x.getImageData(Math.max(0, Math.min(C.W - 1, Math.round(u * C.W))), Math.max(0, Math.min(C.H - 1, Math.round(v * C.H))), 1, 1).data;
+  return '#' + [d[0], d[1], d[2]].map((q) => q.toString(16).padStart(2, '0')).join('');
 }
 
 function tapImage(u, v) {
@@ -740,9 +1042,244 @@ const GRAD = { temp: ['#3d7bff', '#ffffff', '#ffc23d'], tint: ['#2fd14c', '#ffff
 function refreshPanel() {
   if (!panelEl) return;
   const scroll = panelEl.scrollTop;
-  const kids = PANELS[S.tool === 'edit' ? S.tab : S.tool]?.() || [];
+  const kids = (S.mode === 'creative' ? creativePanel() : PANELS[S.tool === 'edit' ? S.tab : S.tool]?.()) || [];
   panelEl.replaceChildren(...[kids].flat(Infinity).filter((k) => k != null && k !== false));
   panelEl.scrollTop = scroll;
+}
+
+// ------------------------------------------------------------------ creative panels
+const lsl = (label, o, k, min, max, opt = {}) => slider(label, '', min, max, { zero: opt.zero ?? (min < 0 ? 0 : min), dec: opt.dec || 0, fmtv: opt.fmtv, get: () => o[k], set: (v, e) => { o[k] = v; (opt.after || updLayer)(e); } });
+const BLENDS = [['source-over', 'Normal', 'عادي'], ['multiply', 'Multiply', 'ضرب'], ['screen', 'Screen', 'تفتيح'], ['overlay', 'Overlay', 'تراكب'], ['soft-light', 'Soft light', 'ضوء ناعم'], ['hard-light', 'Hard light', 'ضوء قوي'], ['darken', 'Darken', 'تغميق'], ['lighten', 'Lighten', 'تفتيح أقوى'], ['color-dodge', 'Dodge', 'إضاءة'], ['color-burn', 'Burn', 'حرق'], ['difference', 'Difference', 'فرق'], ['exclusion', 'Exclusion', 'استبعاد'], ['hue', 'Hue', 'تدرج'], ['saturation', 'Saturation', 'تشبع'], ['color', 'Color', 'لون'], ['luminosity', 'Luminosity', 'إضاءة لونية']];
+const RATIOS = [[0, 'Original', 'الأصلي'], [1, '1:1', '1:1'], [4 / 5, '4:5', '4:5'], [3 / 4, '3:4', '3:4'], [9 / 16, '9:16', '9:16'], [16 / 9, '16:9', '16:9'], [3 / 2, '3:2', '3:2'], [2 / 3, '2:3', '2:3'], [5 / 4, '5:4', '5:4'], [1.91, '1.91:1', '1.91:1']];
+
+/** Colour row: eyedropper, colour wheel, swatches (+ recent). */
+function colorRow(get, set, { none = false } = {}) {
+  const cur = get();
+  const recent = (Settings.get('recentColors') || []).filter((c) => !SWATCHES.includes(c));
+  const sw = (c) => h('button', { class: 'sw-c' + (cur === c ? ' on' : ''), style: { background: c }, onclick: () => { set(c, true); refreshPanel(); } });
+  return h('div', { class: 'colors' },
+    h('button', { class: 'sw-c tool-c', 'aria-label': t('Pick from photo', 'اختيار من الصورة'), onclick: () => { toast(t('Tap the photo to pick a colour', 'انقر على الصورة لاختيار لون')); S.pickColor = (c) => { set(c, true); addRecent(c); refreshPanel(); }; } }, ic('pick')),
+    h('button', { class: 'sw-c wheel', 'aria-label': t('Colour wheel', 'عجلة الألوان'), onclick: () => colorPicker(cur && cur !== 'none' ? cur : '#ff0000', (c, e) => { set(c, e); if (e) { addRecent(c); refreshPanel(); } }) }),
+    none ? h('button', { class: 'sw-c none' + (cur === 'none' ? ' on' : ''), onclick: () => { set('none', true); refreshPanel(); } }) : null,
+    ...recent.slice(0, 8).map(sw), ...SWATCHES.map(sw));
+}
+function addRecent(c) { const r = [c, ...(Settings.get('recentColors') || []).filter((x) => x !== c)].slice(0, 12); Settings.set('recentColors', r); }
+
+/** HSV colour picker: hue ring + saturation/value square, hex field. */
+function colorPicker(init, onChange) {
+  let [hh, ss, vv] = hex2hsv(init || '#ff0000');
+  const SZ = 250, ring = 24;
+  const cv = h('canvas', { class: 'cpick', width: SZ * 2, height: SZ * 2, style: { width: SZ + 'px', height: SZ + 'px' } });
+  const prev = h('div', { class: 'cprev' }); const hex = h('input', { class: 'field', value: init, maxlength: 7, style: { width: '110px', textAlign: 'center' } });
+  const x = cv.getContext('2d'); x.scale(2, 2);
+  const R = SZ / 2, ri = R - ring, sq = ri * Math.SQRT2 * 0.92, s0 = R - sq / 2;
+  const draw = () => {
+    x.clearRect(0, 0, SZ, SZ);
+    for (let a = 0; a < 360; a += 1) { x.strokeStyle = `hsl(${a},100%,50%)`; x.lineWidth = ring; x.beginPath(); x.arc(R, R, R - ring / 2, (a - 1) * Math.PI / 180, (a + 1) * Math.PI / 180); x.stroke(); }
+    const g1 = x.createLinearGradient(s0, 0, s0 + sq, 0); g1.addColorStop(0, '#fff'); g1.addColorStop(1, `hsl(${hh},100%,50%)`); x.fillStyle = g1; x.fillRect(s0, s0, sq, sq);
+    const g2 = x.createLinearGradient(0, s0, 0, s0 + sq); g2.addColorStop(0, 'rgba(0,0,0,0)'); g2.addColorStop(1, '#000'); x.fillStyle = g2; x.fillRect(s0, s0, sq, sq);
+    const a = hh * Math.PI / 180; const kx = R + Math.cos(a) * (R - ring / 2), ky = R + Math.sin(a) * (R - ring / 2);
+    x.lineWidth = 3; x.strokeStyle = '#fff'; x.beginPath(); x.arc(kx, ky, ring / 2 - 1, 0, 7); x.stroke();
+    const px = s0 + ss * sq, py = s0 + (1 - vv) * sq; x.strokeStyle = vv > 0.5 ? '#000' : '#fff'; x.lineWidth = 2; x.beginPath(); x.arc(px, py, 8, 0, 7); x.stroke();
+    const c = hsv2hex(hh, ss, vv); prev.style.background = c; if (document.activeElement !== hex) hex.value = c;
+  };
+  let drag = 0;
+  const at = (e, start) => {
+    const r = cv.getBoundingClientRect(); const px = e.clientX - r.left, py = e.clientY - r.top; const d = Math.hypot(px - R, py - R);
+    if (start) drag = d > ri - 4 ? 1 : (px >= s0 - 6 && px <= s0 + sq + 6 && py >= s0 - 6 && py <= s0 + sq + 6) ? 2 : 0;
+    if (drag === 1) hh = (Math.atan2(py - R, px - R) * 180 / Math.PI + 360) % 360;
+    else if (drag === 2) { ss = Math.max(0, Math.min(1, (px - s0) / sq)); vv = Math.max(0, Math.min(1, 1 - (py - s0) / sq)); }
+    draw(); onChange(hsv2hex(hh, ss, vv), false);
+  };
+  cv.addEventListener('pointerdown', (e) => { cv.setPointerCapture(e.pointerId); at(e, true); });
+  cv.addEventListener('pointermove', (e) => { if (drag) at(e, false); });
+  cv.addEventListener('pointerup', () => { drag = 0; });
+  hex.addEventListener('input', () => { if (/^#[0-9a-f]{6}$/i.test(hex.value)) { [hh, ss, vv] = hex2hsv(hex.value); draw(); onChange(hex.value.toLowerCase(), false); } });
+  const grid = h('div', { class: 'cgrid' }, ...SWATCHES.map((c) => h('button', { class: 'sw-c', style: { background: c }, onclick: () => { [hh, ss, vv] = hex2hsv(c); draw(); onChange(c, false); } })));
+  const d = dialog(null, [h('div', { class: 'cphead' }, h('button', { class: 'ib', onclick: () => { onChange(init, true); d.remove(); } }, ic('close')), prev, hex, h('button', { class: 'ib', onclick: () => { onChange(hsv2hex(hh, ss, vv), true); d.remove(); } }, ic('check'))), h('div', { style: { display: 'flex', justifyContent: 'center', margin: '8px 0' } }, cv), grid], { dismissable: false });
+  d.querySelector('.dialog').classList.add('cdialog');
+  draw();
+}
+
+/** Full-screen text editor (new text when Ly is null). */
+function editText(Ly) {
+  const ta = h('textarea', { class: 'tedit', dir: 'auto', placeholder: t('Type your text…', 'اكتب نصك…') }); ta.value = Ly ? Ly.text : '';
+  if (Ly) { ta.style.fontFamily = fontFamily(Ly.font); ta.style.color = Ly.color; }
+  let color = Ly ? Ly.color : '#ffffff';
+  const sws = h('div', { class: 'colors', style: { justifyContent: 'center' } }, ...SWATCHES.slice(0, 12).map((c) => h('button', { class: 'sw-c', style: { background: c }, onclick: () => { color = c; ta.style.color = c; } })));
+  const done = () => {
+    const v = ta.value.trim() ? ta.value : ''; ov.remove();
+    if (!Ly) { if (!v) return; const L = newText(v); L.color = color; L.font = /[؀-ۿ]/.test(v) ? 'cairo' : 'montserrat'; loadFont(L.font).then(() => updLayer()); addLayer(L); S.ltab = 'font'; renderTabs(); refreshPanel(); }
+    else { if (!v) { deleteLayer(Ly.id); return; } Ly.text = v; Ly.color = color; updLayer(true); }
+  };
+  const ov = h('div', { class: 'tover' },
+    h('div', { class: 'tbar' }, h('button', { class: 'ib', onclick: () => ov.remove() }, ic('close')), h('div', { class: 'sp' }), h('button', { class: 'ib', onclick: done }, ic('check'))),
+    ta, sws);
+  document.body.append(ov); setTimeout(() => ta.focus(), 50);
+}
+
+function fontPanel(Ly) {
+  const cat = S.fontCat || 'all'; const mine = Settings.get('myFonts') || [];
+  const chips = h('div', { class: 'chips' },
+    chip(t('All', 'الكل'), cat === 'all', () => { S.fontCat = 'all'; refreshPanel(); }), chip(t('Arabic', 'عربي'), cat === 'ar', () => { S.fontCat = 'ar'; refreshPanel(); }),
+    chip(t('English', 'إنجليزي'), cat === 'en', () => { S.fontCat = 'en'; refreshPanel(); }), chip(t('My Fonts', 'خطوطي') + (mine.length ? ` (${mine.length})` : ''), cat === 'mine', () => { S.fontCat = 'mine'; refreshPanel(); }, 'star'),
+    chip(t('Add font', 'إضافة خط'), false, () => importFont(Ly), 'upload'));
+  const sample = /[؀-ۿ]/.test(Ly.text) ? Ly.text.slice(0, 10) : null;
+  const list = cat === 'mine' ? mine.map((f) => [f.id, f.name, null, 'mine']) : FONTS.filter((f) => cat === 'all' || f[3] === cat || f[3] === 'all');
+  const items = list.map(([id, name, , sc]) => {
+    loadFont(id);
+    const b = h('button', { class: 'fitem' + (Ly.font === id ? ' on' : ''), style: { fontFamily: fontFamily(id) }, onclick: async () => { await loadFont(id); Ly.font = id; updLayer(true); refreshPanel(); } }, sample || (sc === 'ar' ? 'أبجد' : 'Abc'), h('small', {}, name));
+    if (sc === 'mine') b.append(h('i', { class: 'fdel', onclick: (e) => { e.stopPropagation(); ask(t('Delete this font?', 'حذف هذا الخط؟')).then((ok) => { if (!ok) return; Settings.set('myFonts', (Settings.get('myFonts') || []).filter((x) => x.id !== id)); refreshPanel(); }); } }, '×'));
+    return b;
+  });
+  if (cat === 'mine' && !mine.length) items.push(h('div', { class: 'note' }, t('Import your own .ttf / .otf fonts — they are saved in My Fonts on this device.', 'استورد خطوطك ‎.ttf / .otf — تُحفظ في «خطوطي» على هذا الجهاز.')));
+  return [chips, h('div', { class: 'fonts' }, ...items)];
+}
+function importFont(Ly) {
+  const i = h('input', { type: 'file', accept: '.ttf,.otf,.woff,.woff2,font/ttf,font/otf,application/x-font-ttf,application/octet-stream', style: { display: 'none' } });
+  i.onchange = async () => {
+    const f = i.files[0]; i.remove(); if (!f) return;
+    try {
+      const id = 'u' + uid(); const name = f.name.replace(/\.(ttf|otf|woff2?)$/i, '');
+      await addUserFont(id, name, await f.arrayBuffer());
+      await Store.putBlob('font_' + id, f);
+      Settings.set('myFonts', [...(Settings.get('myFonts') || []), { id, name }]);
+      if (Ly) { Ly.font = id; updLayer(true); }
+      S.fontCat = 'mine'; refreshPanel(); toast(t('Font added to My Fonts', 'تمت إضافة الخط إلى خطوطي'));
+    } catch (e) { toast(t('This font file could not be read', 'تعذرت قراءة ملف الخط')); }
+  };
+  document.body.append(i); i.click();
+}
+function shadowPanel(Ly) {
+  const sh = Ly.shadow;
+  return [toggle(t('Shadow', 'الظل'), sh.on, (on) => { sh.on = on; updLayer(true); refreshPanel(); }),
+    sh.on ? [colorRow(() => sh.color, (c, e) => { sh.color = c; updLayer(e); }), lsl(t('Blur', 'التمويه'), sh, 'blur', 0, 100), lsl(t('Distance', 'المسافة'), sh, 'dist', 0, 100), lsl(t('Angle', 'الزاوية'), sh, 'angle', 0, 360, { zero: 45, fmtv: (v) => Math.round(v) + '°' }), lsl(t('Opacity', 'الشفافية'), sh, 'opacity', 0, 100, { zero: 60 })] : null];
+}
+function arrangePanel(Ly) {
+  return [h('div', { class: 'chips' },
+    chip(t('Duplicate', 'تكرار'), false, () => { const c = JSON.parse(JSON.stringify(Ly)); c.id = uid(); c.x = Math.min(0.95, c.x + 0.04); c.y = Math.min(0.95, c.y + 0.04); addLayer(c); }, 'dup'),
+    chip(t('Flip H', 'قلب أفقي'), Ly.flipX, () => { Ly.flipX = !Ly.flipX; updLayer(true); refreshPanel(); }, 'flip'),
+    chip(t('Flip V', 'قلب عمودي'), Ly.flipY, () => { Ly.flipY = !Ly.flipY; updLayer(true); refreshPanel(); }, 'flip'),
+    chip(t('Front', 'للأمام'), false, () => moveLayer(Ly, 1), 'front'), chip(t('Back', 'للخلف'), false, () => moveLayer(Ly, -1), 'backward'),
+    chip(t('Center', 'توسيط'), false, () => { Ly.x = 0.5; Ly.y = 0.5; updLayer(true); }, 'align'),
+    chip(Ly.locked ? t('Unlock', 'فتح') : t('Lock', 'قفل'), Ly.locked, () => { Ly.locked = !Ly.locked; commit(); refreshPanel(); drawOverlay(); }, Ly.locked ? 'lock' : 'unlock'),
+    chip(t('Delete', 'حذف'), false, () => deleteLayer(Ly.id), 'trash')),
+    lsl(t('Rotate', 'تدوير'), Ly, 'rot', -180, 180, { fmtv: (v) => Math.round(v) + '°' })];
+}
+function blendPanel(Ly) { return [h('div', { class: 'chips wrap' }, ...BLENDS.map(([id, en, ar]) => chip(t(en, ar), (Ly.blend || 'source-over') === id, () => { Ly.blend = id; updLayer(true); refreshPanel(); })))]; }
+function sizePanel(Ly) {
+  if (Ly.type === 'text') return [lsl(t('Font size', 'حجم الخط'), Ly, 'fs', 0.01, 0.6, { dec: 3, zero: 0.09, fmtv: (v) => Math.round(v * 1000) / 10 + '' })];
+  if (Ly.type === 'image') return [lsl(t('Size', 'الحجم'), Ly, 'w', 0.05, 2, { dec: 3, zero: 0.5, fmtv: (v) => Math.round(v * 100) + '%' }), lsl(t('Corner radius', 'تدوير الزوايا'), Ly, 'radius', 0, 100)];
+  return [lsl(t('Width', 'العرض'), Ly, 'w', 0.02, 2, { dec: 3, zero: 0.4, fmtv: (v) => Math.round(v * 100) + '%' }), lsl(t('Height', 'الارتفاع'), Ly, 'h', 0.02, 2, { dec: 3, zero: 0.4, fmtv: (v) => Math.round(v * 100) + '%' })];
+}
+function gradRow(o) {
+  return [h('div', { class: 'chips' }, chip(t('Solid', 'لون'), !o.grad, () => { o.grad = null; updLayer(true); refreshPanel(); }), chip(t('Gradient', 'تدرج'), !!o.grad, () => { o.grad = o.grad || { c1: o.color, c2: '#ff3d71', angle: 0 }; updLayer(true); refreshPanel(); }, 'linear')),
+    o.grad ? [h('div', { class: 'sec' }, t('Start', 'البداية')), colorRow(() => o.grad.c1, (c, e) => { o.grad.c1 = c; updLayer(e); }), h('div', { class: 'sec' }, t('End', 'النهاية')), colorRow(() => o.grad.c2, (c, e) => { o.grad.c2 = c; updLayer(e); }), lsl(t('Angle', 'الزاوية'), o.grad, 'angle', 0, 360, { fmtv: (v) => Math.round(v) + '°' })]
+      : colorRow(() => o.color, (c, e) => { o.color = c; updLayer(e); })];
+}
+
+function creativePanel() {
+  const Ly = selLayer();
+  if (Ly && Ly.type !== 'draw') {
+    const tab = S.ltab;
+    if (tab === 'arrange') return arrangePanel(Ly);
+    if (tab === 'blend') return blendPanel(Ly);
+    if (tab === 'shadow') return shadowPanel(Ly);
+    if (tab === 'opacity') return [lsl(t('Opacity', 'الشفافية'), Ly, 'opacity', 0, 100, { zero: 100 })];
+    if (tab === 'size') return sizePanel(Ly);
+    if (Ly.type === 'text') {
+      if (tab === 'font') return fontPanel(Ly);
+      if (tab === 'color') return gradRow(Ly);
+      if (tab === 'highlight') { const hl = Ly.highlight; return [toggle(t('Highlight', 'تظليل خلف النص'), hl.on, (on) => { hl.on = on; updLayer(true); refreshPanel(); }), hl.on ? [colorRow(() => hl.color, (c, e) => { hl.color = c; updLayer(e); }), lsl(t('Opacity', 'الشفافية'), hl, 'opacity', 0, 100, { zero: 80 }), lsl(t('Roundness', 'تدوير'), hl, 'radius', 0, 100, { zero: 30 })] : null]; }
+      if (tab === 'stroke') { const st = Ly.stroke; return [toggle(t('Stroke', 'حدود النص'), st.on, (on) => { st.on = on; updLayer(true); refreshPanel(); }), st.on ? [colorRow(() => st.color, (c, e) => { st.color = c; updLayer(e); }), lsl(t('Width', 'السماكة'), st, 'width', 1, 100, { zero: 25 })] : null]; }
+      if (tab === 'spacing') return [lsl(t('Letter spacing', 'تباعد الأحرف'), Ly, 'letter', -20, 100), lsl(t('Line spacing', 'تباعد الأسطر'), Ly, 'line', -50, 150)];
+      if (tab === 'bend') return [lsl(t('Bend', 'الانحناء'), Ly, 'bend', -100, 100)];
+      if (tab === 'format') return [h('div', { class: 'chips' },
+        ...[['left', 'Left', 'يسار'], ['center', 'Center', 'وسط'], ['right', 'Right', 'يمين']].map(([a, en, ar]) => chip(t(en, ar), Ly.align === a, () => { Ly.align = a; updLayer(true); refreshPanel(); })),
+        chip(t('Bold', 'عريض'), Ly.bold, () => { Ly.bold = !Ly.bold; updLayer(true); refreshPanel(); }, 'bold'), chip(t('Italic', 'مائل'), Ly.italic, () => { Ly.italic = !Ly.italic; updLayer(true); refreshPanel(); })),
+        h('div', { class: 'chips' }, chip(t('Edit text', 'تعديل النص'), false, () => editText(Ly), 'text'))];
+      return [h('div', { class: 'chips' }, chip(t('Edit text', 'تعديل النص'), false, () => editText(Ly), 'text')), h('div', { class: 'note' }, t('Drag to move · pinch or use the corner handle to resize and rotate · double-tap to edit.', 'اسحب للتحريك · قرّب بإصبعين أو استخدم المقبض للتكبير والتدوير · انقر مرتين للتعديل.'))];
+    }
+    if (Ly.type === 'image') {
+      if (tab === 'cutout') return [h('div', { class: 'chips' }, chip(t('Remove background', 'إزالة الخلفية'), false, () => cutoutLayer(Ly), 'cut'), Ly.orig ? chip(t('Restore', 'استعادة'), false, () => { Ly.asset = Ly.orig; Ly.orig = null; updLayer(true); refreshPanel(); }, 'restore') : null), h('div', { class: 'note' }, t('Cuts the person / subject out of this photo, on the device.', 'يقص الشخص أو العنصر من هذه الصورة على الجهاز.'))];
+      if (tab === 'border') { const b = Ly.border; return [toggle(t('Border', 'الإطار'), b.on, (on) => { b.on = on; updLayer(true); refreshPanel(); }), b.on ? [colorRow(() => b.color, (c, e) => { b.color = c; updLayer(e); }), lsl(t('Width', 'السماكة'), b, 'width', 1, 100, { zero: 10 })] : null, lsl(t('Corner radius', 'تدوير الزوايا'), Ly, 'radius', 0, 100)]; }
+      return [h('div', { class: 'chips' }, chip(t('Replace photo', 'استبدال الصورة'), false, () => pickFile((f) => addPhotoLayer(f, Ly)), 'replace'))];
+    }
+    if (Ly.type === 'shape') {
+      if (tab === 'color') return [toggle(t('Fill', 'تعبئة'), Ly.fillOn !== false, (on) => { Ly.fillOn = on; updLayer(true); refreshPanel(); }), gradRow(Ly)];
+      if (tab === 'outline') { const o = Ly.outline; return [toggle(t('Outline', 'الحدود'), o.on, (on) => { o.on = on; updLayer(true); refreshPanel(); }), o.on ? [colorRow(() => o.color, (c, e) => { o.color = c; updLayer(e); }), lsl(t('Width', 'السماكة'), o, 'width', 1, 100, { zero: 10 })] : null]; }
+      return [shapeGrid((sh) => { Ly.shape = sh; updLayer(true); refreshPanel(); }, Ly.shape)];
+    }
+  }
+  switch (S.ctool) {
+    case 'sticker': {
+      const cat = S.stCat || 'smileys';
+      return [h('div', { class: 'chips' }, ...Object.keys(STICKERS).map((k) => chip({ smileys: '😀', love: '❤️', nature: '🌸', fun: '🎉', hands: '👍', symbols: '✔️' }[k], cat === k, () => { S.stCat = k; refreshPanel(); }))),
+        h('div', { class: 'stickers' }, ...STICKERS[cat].map((e) => h('button', { onclick: () => { const L = newText(e); Object.assign(L, { font: 'emoji', fs: 0.2 }); addLayer(L); S.ltab = 'size'; renderTabs(); refreshPanel(); } }, e)))];
+    }
+    case 'shapes': return [shapeGrid((sh) => { const L = newShape(sh); if (sh === 'line') L.h = 0.06; if (sh === 'arrow') L.h = 0.25; addLayer(L); S.ltab = 'color'; renderTabs(); refreshPanel(); })];
+    case 'draw': {
+      const d = S.dcfg; const tab = S.dtab || (d.erase ? 'eraser' : 'brush'); const Ld = selLayer()?.type === 'draw' ? selLayer() : null;
+      const acts = h('div', { class: 'chips' },
+        chip(t('Undo stroke', 'تراجع خط'), false, () => { if (Ld?.strokes.length) { Ld.strokes.pop(); updLayer(true); } }, 'undo'),
+        chip(t('Clear', 'مسح'), false, () => { if (Ld) { Ld.strokes = []; updLayer(true); } }, 'clear'),
+        chip(t('New layer', 'طبقة جديدة'), false, () => { const L = newDraw(); S.params.layers.push(L); S.sel = L.id; commit(); refreshPanel(); renderLayersPanel(); }, 'plus'));
+      if (tab === 'color') return [colorRow(() => d.color, (c) => { d.color = c; d.erase = false; }), acts];
+      return [lsl(t('Size', 'الحجم'), d, 'size', 1, 100, { zero: 12, after: () => drawOverlay() }), lsl(t('Opacity', 'الشفافية'), d, 'opacity', 1, 100, { zero: 100, after: () => {} }), lsl(t('Hardness', 'الصلابة'), d, 'hard', 0, 100, { zero: 85, after: () => {} }), acts];
+    }
+    case 'canvas': {
+      const cv = S.params.canvas; const tab = S.ctab || 'ratio'; const upd = (e) => { requestRender(); if (e) commit(); };
+      if (tab === 'bgcolor') return [colorRow(() => (cv.bg === 'color' ? cv.color : null), (c, e) => { Object.assign(cv, { bg: 'color', color: c, ratio: cv.ratio || 1 }); upd(e); })];
+      if (tab === 'bg') return [h('div', { class: 'chips' }, chip(t('Blur', 'تمويه'), cv.bg === 'blur', () => { Object.assign(cv, { bg: 'blur', ratio: cv.ratio || 1 }); upd(true); refreshPanel(); }, 'drop'), chip(t('Color', 'لون'), cv.bg === 'color', () => { Object.assign(cv, { bg: 'color', ratio: cv.ratio || 1 }); upd(true); refreshPanel(); }, 'palette'), chip(t('Image', 'صورة'), cv.bg === 'image', () => { S.ctab = 'bgimage'; renderTabs(); pickFile(async (f) => { const key = 'asset_' + uid(); await Store.putBlob(key, f); S.session.blobs.push(key); S.assets.set(key, await loadImage(f)); Object.assign(cv, { bg: 'image', asset: key, ratio: cv.ratio || 1 }); upd(true); refreshPanel(); }); }, 'gallery'))];
+      if (tab === 'frame') return [lsl(t('Photo size', 'حجم الصورة'), cv, 'scale', 30, 100, { zero: 100, after: (e) => upd(e), fmtv: (v) => v + '%' }), lsl(t('Corner radius', 'تدوير الزوايا'), cv, 'radius', 0, 100, { after: (e) => upd(e) })];
+      if (tab === 'bgimage') return [h('div', { class: 'chips' }, chip(t('Choose image', 'اختر صورة'), false, () => pickFile(async (f) => { const key = 'asset_' + uid(); await Store.putBlob(key, f); S.session.blobs.push(key); S.assets.set(key, await loadImage(f)); Object.assign(cv, { bg: 'image', asset: key, ratio: cv.ratio || 1 }); upd(true); refreshPanel(); }), 'gallery'))];
+      return [h('div', { class: 'chips wrap' }, ...RATIOS.map(([r, en, ar]) => chip(t(en, ar), Math.abs((cv.ratio || 0) - r) < 1e-3, () => { cv.ratio = r; upd(true); refreshPanel(); }, r ? 'ratio' : 'gallery'))), h('div', { class: 'note' }, t('Fits the whole photo on a new canvas — then pick a blur, colour or image background.', 'يضع الصورة كاملة على إطار جديد — ثم اختر خلفية مموهة أو لوناً أو صورة.'))];
+    }
+    case 'warp': {
+      const w = S.wcfg;
+      return [lsl(t('Brush size', 'حجم الفرشاة'), w, 'size', 5, 100, { zero: 35, after: () => drawOverlay() }), lsl(t('Strength', 'القوة'), w, 'k', 5, 100, { zero: 50, after: () => {} }),
+        h('div', { class: 'chips' }, chip(t('Undo stroke', 'تراجع خط'), false, () => { S.params.warp.pop(); requestRender(); commit(); }, 'undo'), chip(t('Reset', 'إعادة'), false, () => { S.params.warp = []; requestRender(); commit(); }, 'reset'))];
+    }
+    case 'tools': return [h('div', { class: 'tgrid' },
+      card('crop', t('Crop', 'قص'), t('Ratio & rotate', 'النسبة والتدوير'), () => { setMode('edit'); selectTool('crop'); }),
+      card('heal', t('Remove', 'إزالة'), t('Erase objects', 'حذف العناصر'), () => { setMode('edit'); selectTool('remove'); }),
+      card('cut', t('Remove BG', 'إزالة الخلفية'), t('Transparent PNG', 'PNG شفاف'), () => removeBackground()),
+      card('chart', t('Curves', 'المنحنيات'), t('Tone curve', 'منحنى الدرجات'), () => { setMode('edit'); S.tab = 'light'; S.curveOpen = true; selectTool('edit'); }),
+      card('tune', t('Adjust', 'ضبط'), t('Light & color', 'الإضاءة واللون'), () => { setMode('edit'); selectTool('edit'); }),
+      card('auto', t('Enhance', 'تحسين'), t('One tap', 'بنقرة'), () => runAuto()),
+      card('blur', t('Tilt shift', 'تمويه انتقائي'), t('Lens blur', 'تمويه العدسة'), () => { setMode('edit'); S.tab = 'blur'; selectTool('edit'); }),
+      card('flip', t('Flip / Rotate', 'قلب / تدوير'), t('Geometry', 'الهندسة'), () => { setMode('edit'); selectTool('crop'); }),
+      card('mask', t('Selection', 'تحديد'), t('Masks', 'الأقنعة'), () => { setMode('edit'); selectTool('mask'); }),
+      card('warp', t('Warp', 'تشويه'), t('Reshape', 'إعادة تشكيل'), () => selectCTool('warp')),
+      card('canvas', t('Resize canvas', 'تغيير الإطار'), t('Ratio & background', 'النسبة والخلفية'), () => selectCTool('canvas')),
+      card('hq', t('AI enhance', 'تحسين بالذكاء'), t('Upscale', 'تكبير'), () => { setMode('edit'); selectTool('ai'); }),
+      card('expand', t('AI expand', 'توسيع بالذكاء'), t('Outpaint', 'توسيع الصورة'), () => { setMode('edit'); selectTool('ai'); }))];
+  }
+  return [h('div', { class: 'note' }, t('Add text, photos, stickers, shapes or drawings. Tap a layer to select it; drag to move, pinch to resize and rotate.', 'أضف نصاً أو صوراً أو ملصقات أو أشكالاً أو رسماً. انقر على الطبقة لتحديدها، واسحب للتحريك، وقرّب بإصبعين للتكبير والتدوير.'))];
+}
+function shapeGrid(onPick, cur) {
+  return h('div', { class: 'shapes' }, ...SHAPES.map((sh) => {
+    const c = h('canvas', { width: 88, height: 88 }); const x = c.getContext('2d'); x.translate(44, 44); x.fillStyle = '#c69cff'; x.fill(shapePath(x, sh, 60, sh === 'line' ? 8 : sh === 'arrow' ? 34 : 60), 'evenodd');
+    return h('button', { class: cur === sh ? 'on' : '', onclick: () => onPick(sh) }, c);
+  }));
+}
+async function cutoutLayer(Ly) {
+  const b = busy(t('Removing background…', 'جارٍ إزالة الخلفية…'));
+  try {
+    const img = S.assets.get(Ly.asset); if (!img) throw new Error('no image');
+    if (segFailed) throw new Error(t('Subject detection is not available here', 'كشف العنصر غير متاح هنا'));
+    const sg = await getSegmenter();
+    const c = h('canvas'); const k = Math.min(1, 2048 / Math.max(img.width, img.height)); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+    const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(img, 0, 0, c.width, c.height);
+    const res = sg.segment(c); const bg = res.confidenceMasks[0]; const mw = bg.width, mh = bg.height, data = bg.getAsFloat32Array();
+    const mc = h('canvas'); mc.width = mw; mc.height = mh; const mx = mc.getContext('2d'); const mid = mx.createImageData(mw, mh);
+    for (let i = 0; i < mw * mh; i++) { mid.data[i * 4 + 3] = Math.round(Math.max(0, Math.min(1, ((1 - data[i]) - 0.35) / 0.3)) * 255); }
+    res.close?.(); mx.putImageData(mid, 0, 0);
+    x.globalCompositeOperation = 'destination-in'; x.imageSmoothingQuality = 'high'; x.drawImage(mc, 0, 0, c.width, c.height);
+    const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+    const key = 'asset_' + uid(); await Store.putBlob(key, blob); S.session.blobs.push(key); S.assets.set(key, await loadImage(blob));
+    Ly.orig = Ly.orig || Ly.asset; Ly.asset = key; updLayer(true); refreshPanel(); b.close();
+  } catch (e) { segFailed = segFailed || false; b.close(); toast(e.message || String(e)); }
 }
 
 // ------------------------------------------------------------------ panels
@@ -820,11 +1357,17 @@ const PANELS = {
       S.preset ? h('div', { class: 'chips' }, chip(t('Remove preset', 'إزالة الإعداد'), false, () => { S.params = clone(S.presetBase); S.preset = null; S.presetBase = null; requestRender(); commit(); refreshPanel(); }, 'close')) : null];
   },
   remove() {
-    return [h('div', { class: 'note', style: { paddingBottom: '4px' } }, t('Tap or paint over spots, blemishes or small objects to remove them.', 'انقر أو ارسم فوق العيوب أو الأشياء الصغيرة لإزالتها.')),
-      slider(t('Brush size', 'حجم الفرشاة'), '', 1, 100, { zero: 30, get: () => S.healSize, set: (v) => { S.healSize = v; } }),
+    const n = S.rm.strokes.length, done = S.params.erase.length + S.params.heal.length;
+    return [h('div', { class: 'chips' },
+        chip(t('Brush', 'فرشاة'), !S.rm.erase, () => { S.rm.erase = false; refreshPanel(); }, 'brush'),
+        chip(t('Erase', 'ممحاة'), S.rm.erase, () => { S.rm.erase = true; refreshPanel(); }, 'erase'),
+        h('button', { class: 'chip pri', disabled: !n, onclick: () => applyRemove() }, ic('auto'), t('Remove', 'إزالة'))),
+      slider(t('Brush size', 'حجم الفرشاة'), '', 1, 100, { zero: 30, get: () => S.rm.size, set: (v) => { S.rm.size = v; } }),
       h('div', { class: 'chips' },
-        chip(t('Undo spot', 'تراجع عن نقطة'), false, () => { S.params.heal.pop(); requestRender(); commit(); }, 'undo'),
-        chip(t('Clear all', 'مسح الكل'), false, () => { S.params.heal = []; requestRender(); commit(); }, 'trash')),
+        chip(t('Clear selection', 'مسح التحديد'), false, () => { S.rm.strokes = []; drawOverlay(); refreshPanel(); }, 'clear'),
+        chip(t('Undo removal', 'تراجع عن إزالة'), false, () => { if (S.params.erase.length) S.params.erase.pop(); else S.params.heal.pop(); requestRender(); commit(); refreshPanel(); }, 'undo'),
+        chip(t('Clear all', 'مسح الكل') + (done ? ` (${done})` : ''), false, () => { S.params.erase = []; S.params.heal = []; requestRender(); commit(); refreshPanel(); }, 'trash')),
+      h('div', { class: 'note' }, t('Paint over the object (red), then tap Remove — the area is rebuilt from its surroundings.', 'ارسم فوق العنصر (بالأحمر) ثم اضغط «إزالة» — تتم إعادة بناء المنطقة من محيطها.')),
       sec(t('Generative remove (cloud AI)', 'إزالة توليدية (ذكاء سحابي)')),
       promptRow(t('e.g. remove the people in the background', 'مثال: أزل الأشخاص في الخلفية'), (s) => runPrompt('Remove the following from the photo and fill the area naturally and seamlessly: ' + s + '. Keep everything else identical.', 'edit'))];
   },
@@ -1118,7 +1661,7 @@ function resetDialog() {
   const s = dialog(t('Reset', 'إعادة تعيين'), h('div', { class: 'plist' },
     ...[['adjustments', t('Adjustments', 'التعديلات')], ['all', t('All', 'الكل')], ['import', t('To Import', 'إلى الاستيراد')], ['open', t('To Open', 'إلى حالة الفتح')]].map(([k, l]) => h('button', { class: 'pitem', onclick: () => {
       s.remove();
-      if (k === 'adjustments') { const g = S.params.geometry, he = S.params.heal; S.params = defaultParams(); S.params.geometry = g; S.params.heal = he; requestRender(); commit(); }
+      if (k === 'adjustments') { const o = S.params; S.params = defaultParams(); for (const kk of ['geometry', 'heal', 'layers', 'canvas', 'warp', 'erase']) S.params[kk] = o[kk]; requestRender(); commit(); }
       else if (k === 'all') { S.params = defaultParams(); requestRender(); commit(); }
       else if (k === 'import') revertToOriginal();
       else pushSource(S.session.srcKeyOpen || S.session.srcKey, S.session.openParams || defaultParams());
@@ -1183,7 +1726,9 @@ async function renderFull(maxDim, params = S.params) {
   // iOS canvas limit ≈ 16.7 MP
   const iw = img.width, ih = img.height; let md = Math.min(maxDim, Math.max(iw, ih));
   const area = (md / Math.max(iw, ih)) ** 2 * iw * ih; if (area > 16e6) md = Math.floor(md * Math.sqrt(16e6 / area));
-  const geo = applyHeal(buildGeoCanvas(img, params.geometry, md), params.heal);
+  let geo = applyHeal(buildGeoCanvas(img, params.geometry, md), params.heal);
+  if (params.erase?.length) geo = eraseStage(geo, params.erase, [], 900);
+  if (params.warp?.length) geo = applyWarp(geo, params.warp);
   const c = h('canvas'); const e = new Engine(c);
   e.setSource(geo); e.stats = S.engine?.stats;
   if (S.segCanvas) e.setSegmentation(S.segCanvas, S.hasSubject);
@@ -1193,6 +1738,19 @@ async function renderFull(maxDim, params = S.params) {
   return out;
 }
 
+/** Puts the rendered photo on its canvas (ratio / background) and draws the layers on top. */
+async function composeFull(photo, params = S.params) {
+  if (!params.layers?.length && !params.canvas?.ratio) return photo;
+  await ensureAssets();
+  let L = compLayout(photo.width, photo.height, params.canvas);
+  const k = Math.min(1, Math.sqrt(16e6 / (L.W * L.H)));
+  if (k < 1) L = { W: Math.round(L.W * k), H: Math.round(L.H * k), x: L.x * k, y: L.y * k, w: L.w * k, h: L.h * k };
+  const out = h('canvas'); out.width = L.W; out.height = L.H; const x = out.getContext('2d');
+  drawBackground(x, L, params.canvas, photo, S.assets);
+  drawPhoto(x, L, params.canvas, photo);
+  drawLayers(x, L.W, L.H, params.layers, S.assets);
+  return out;
+}
 async function exportImage() {
   const fmtS = Settings.get('exportFormat'); const q = Settings.get('jpegQuality') / 100;
   let cancelled = false;
@@ -1200,7 +1758,7 @@ async function exportImage() {
   try {
     await sleep(30);
     const size = Settings.get('exportSize') || 8192;
-    const c = await renderFull(size);
+    const c = await composeFull(await renderFull(size));
     if (cancelled) return;
     const type = fmtS === 'jpeg' ? 'image/jpeg' : fmtS === 'webp' ? 'image/webp' : 'image/png';
     const blob = await new Promise((r) => c.toBlob(r, type, q));
@@ -1311,4 +1869,4 @@ function renderSettings(fromEditor = false) {
 loadUserPresets();
 boot();
 // debugging / automation hook
-window.LightA = { S, requestRender, commit, selectTool, addMask, startPaint, movePaint, endPaint, refreshPanel, runAuto, applyPreset, PRESET_CATEGORIES };
+window.LightA = { S, requestRender, commit, selectTool, addMask, startPaint, movePaint, endPaint, refreshPanel, runAuto, applyPreset, PRESET_CATEGORIES, setMode, selectCTool, selectLayer, addLayer, newText, newShape, newImage, applyRemove, composeFull, renderFull, editText, colorPicker, drawLayersPreview, renderTabs };

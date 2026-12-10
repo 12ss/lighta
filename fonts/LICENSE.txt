@@ -1,0 +1,4 @@
+Bundled fonts are from Google Fonts (packaged by @expo-google-fonts) and are licensed under the SIL Open Font License 1.1:
+Cairo, Tajawal, Amiri, Lalezar, Reem Kufi, Changa, El Messiri, Aref Ruqaa, Rakkas, Lemonada, Marhey,
+Montserrat, Playfair Display, Pacifico, Bebas Neue, Lobster, Dancing Script, Oswald, Anton, Caveat, Righteous.
+https://openfontlicense.org
