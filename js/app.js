@@ -1,6 +1,6 @@
 // Light A — iPhone / web edition. Vanilla JS, no build step.
 import { Engine, defaultParams, normParams, clone, buildGeoCanvas, applyHeal, autoEnhance, skyMask, yccStats, PROFILES } from './engine.js';
-import { FONTS, fontFamily, loadFont, addUserFont, userFonts, SWATCHES, newText, newImage, newShape, newDraw, compLayout, drawBackground, drawPhoto, drawLayers, renderLayer, layerSize, layerCorners, hitLayer, scaleLayer, applyWarp, hsv2hex, hex2hsv, STICKERS, SHAPES, shapePath } from './layers.js';
+import { FONTS, fontFamily, loadFont, addUserFont, userFonts, SWATCHES, newText, newImage, newShape, newDraw, compLayout, drawBackground, drawPhoto, drawLayers, renderLayer, layerSize, layerCorners, hitLayer, scaleLayer, applyWarp, hsv2hex, hex2hsv, STICKERS, SHAPES, shapePath, BRUSHES, setLayerBase, rrect, strokeBrush } from './layers.js';
 import { inpaint, strokesMask } from './inpaint.js';
 import { Store, Settings } from './store.js';
 import { Magnific, canvasB64 } from './ai.js';
@@ -65,7 +65,7 @@ const S = {
   zoom: 1, ox: 0, oy: 0, preset: null, presetBase: null, presetAmt: 100, wbPick: false, busy: null, abort: null,
   // creative mode
   mode: 'edit', ctool: null, sel: null, ltab: null, assets: new Map(), comp: null, layersOpen: false, pickColor: null,
-  rm: { strokes: [], erase: false, size: 30 }, dcfg: { color: '#ffffff', size: 12, opacity: 100, hard: 85, erase: false }, wcfg: { mode: 'warp', size: 35, k: 50 },
+  rm: { strokes: [], erase: false, size: 30 }, dcfg: { color: '#ffffff', size: 12, opacity: 100, hard: 85, erase: false, brush: 'pen' }, lm: { size: 18, erase: true, hard: 75 }, cc: { size: 22, hard: 60, src: null, setting: true }, wcfg: { mode: 'warp', size: 35, k: 50 },
   geoBase: null, eraseCache: [], warpKey: '', warpSrc: null,
 };
 let app;
@@ -84,10 +84,25 @@ function boot() {
   applyLang(); applyTheme();
   matchMedia('(prefers-color-scheme: light)').addEventListener?.('change', applyTheme);
   document.addEventListener('settings', (e) => { if (e.detail === 'language') { applyLang(); route(); } if (e.detail === 'theme') applyTheme(); });
-  // shared images (Web Share Target is not supported on iOS; files are opened via the picker)
+  // phone / tablet → app layout (standalone PWA on iPhone); computer → wide desktop layout with a side panel
+  const desk = matchMedia('(min-width: 900px) and (hover: hover) and (pointer: fine)');
+  const applyDesk = () => { const on = desk.matches; if (on !== document.documentElement.classList.contains('desk')) { document.documentElement.classList.toggle('desk', on); if (S.editing) { layoutStage?.(); drawOverlay?.(); } } };
+  applyDesk(); desk.addEventListener?.('change', applyDesk);
+  document.addEventListener('keydown', onKey);
   route();
 }
 
+/** Desktop shortcuts: Ctrl/⌘+Z undo, Ctrl/⌘+Shift+Z or Ctrl+Y redo, Delete removes the selected layer, Esc deselects, Ctrl+S export. */
+function onKey(e) {
+  if (!S.editing || /input|textarea/i.test(document.activeElement?.tagName || '') || document.querySelector('.scrim, .tover')) return;
+  const mod = e.ctrlKey || e.metaKey; const k = e.key.toLowerCase();
+  if (mod && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+  else if (mod && k === 'y') { e.preventDefault(); redo(); }
+  else if (mod && k === 's') { e.preventDefault(); commit(); exportImage(); }
+  else if ((k === 'delete' || k === 'backspace') && S.mode === 'creative' && S.sel) { e.preventDefault(); deleteLayer(S.sel); }
+  else if (k === 'escape' && S.sel) selectLayer(null);
+  else if (S.mode === 'creative' && S.sel && k.startsWith('arrow')) { const Ly = selLayer(); if (!Ly || Ly.locked || Ly.type === 'draw') return; e.preventDefault(); const st = e.shiftKey ? 0.02 : 0.004; if (k === 'arrowleft') Ly.x -= st; if (k === 'arrowright') Ly.x += st; if (k === 'arrowup') Ly.y -= st; if (k === 'arrowdown') Ly.y += st; updLayer(); clearTimeout(S.keyT); S.keyT = setTimeout(commit, 400); }
+}
 function route(screen) {
   if (screen === 'settings') return renderSettings();
   if (S.editing) return renderEditor();
@@ -101,6 +116,61 @@ function pickImage(capture) {
   document.body.append(inp); inp.click();
 }
 
+// ---------- AI studio on the home screen
+const GEN_MODELS = [
+  ['nano-banana-pro', 'Nano Banana Pro', '/v1/ai/text-to-image/nano-banana-pro', true],
+  ['nano-banana-pro-flash', 'Nano Banana 2 (Flash)', '/v1/ai/text-to-image/nano-banana-pro-flash', true],
+  ['seedream-v5-pro', 'Seedream 5 Pro', '/v1/ai/text-to-image/seedream-v5-pro', true],
+  ['flux-2-pro', 'Flux 2 Pro', '/v1/ai/text-to-image/flux-2-pro', true],
+  ['gpt-image-2', 'GPT Image 2', '/v1/ai/text-to-image/gpt-image-2', true],
+  ['mystic', 'Magnific Mystic', '/v1/ai/mystic', false],
+];
+const GEN_RATIOS = [['1:1', 'square_1_1'], ['4:5', 'social_post_4_5'], ['3:4', 'traditional_3_4'], ['9:16', 'social_story_9_16'], ['16:9', 'widescreen_16_9'], ['3:2', 'classic_4_3']];
+function aiHub() {
+  const withPhoto = (fn) => () => { S.pendingAction = fn; pickImage(false); };
+  const c = (icn, title, sub, fn, cls = '') => h('button', { class: 'aicard ' + cls, onclick: fn }, h('span', { class: 'aiic' }, ic(icn)), h('b', {}, title), h('small', {}, sub));
+  return h('div', { class: 'aihub' },
+    h('div', { class: 'row-h' }, h('h2', {}, ic('generate'), t('AI Studio', 'استوديو الذكاء الاصطناعي'))),
+    h('div', { class: 'aigrid' },
+      c('generate', t('Create image', 'إنشاء صورة'), 'Nano Banana Pro · Flux · Seedream', () => generateDialog(), 'big'),
+      c('hq', t('Upscale & enhance', 'تكبير وتحسين'), t('Magnific ×2 / ×4', 'Magnific ×2 / ×4'), withPhoto(() => cloud(t('AI upscaling…', 'تكبير بالذكاء الاصطناعي…'), (cl, b, st, sig) => cl.upscale(b, '2x', 2, st, sig)))),
+      c('cut', t('Remove background', 'إزالة الخلفية'), t('Transparent PNG', 'PNG شفاف'), withPhoto(() => runBg('none'))),
+      c('bgfill', t('White background', 'خلفية بيضاء'), t('Product / ID photo', 'منتجات / صور شخصية'), withPhoto(() => runBg('white', '#ffffff'))),
+      c('sparkle', t('Pro enhance', 'تحسين احترافي'), t('Face kept the same', 'بدون تغيير الوجه'), withPhoto(() => { const pr = PROMPT_CATEGORIES[0].prompts[0]; runPrompt(pr.prompt, pr.engine); })),
+      c('expand', t('Expand photo', 'توسيع الصورة'), t('AI outpaint', 'توسيع ذكي'), withPhoto(() => cloud(t('Expanding…', 'توسيع الصورة…'), (cl, b, st, sig) => cl.expand(b, 256, 256, 256, 256, st, sig)))),
+      c('light', t('Relight', 'إعادة الإضاءة'), t('Studio light', 'إضاءة استوديو'), withPhoto(() => runPrompt(PROMPT_CATEGORIES[0].prompts[4].prompt, 'relight')))));
+}
+function generateDialog() {
+  let model = Settings.get('genModel') || GEN_MODELS[0][0], ratio = Settings.get('genRatio') || '1:1', res = Settings.get('genRes') || '2K'; const refs = [];
+  const ta = h('textarea', { class: 'field gprompt', dir: 'auto', rows: 4, placeholder: t('Describe the image… e.g. a cozy cafe at sunset, cinematic, 35mm', 'صف الصورة… مثل: مقهى دافئ وقت الغروب، سينمائي، عدسة 35mm') });
+  ta.value = Settings.get('genLast') || '';
+  const box = h('div', { class: 'gbox' });
+  const draw = () => box.replaceChildren(
+    h('div', { class: 'sec' }, t('Model', 'النموذج')), h('div', { class: 'chips wrap' }, ...GEN_MODELS.map(([id, name]) => chip(name, model === id, () => { model = id; draw(); }))),
+    h('div', { class: 'sec' }, t('Shape', 'الشكل')), h('div', { class: 'chips wrap' }, ...GEN_RATIOS.map(([r]) => chip(r, ratio === r, () => { ratio = r; draw(); }, 'ratio'))),
+    h('div', { class: 'sec' }, t('Quality', 'الجودة')), h('div', { class: 'chips' }, ...['1K', '2K', '4K'].map((r) => chip(r, res === r, () => { res = r; draw(); }))),
+    h('div', { class: 'sec' }, t('Reference photos (optional)', 'صور مرجعية (اختياري)')),
+    h('div', { class: 'chips wrap' }, ...refs.map((r, i) => chip(t('Photo ', 'صورة ') + (i + 1) + ' ✕', true, () => { refs.splice(i, 1); draw(); })), refs.length < 3 ? chip(t('Add photo', 'إضافة صورة'), false, () => pickFile(async (f) => { const img = await loadImage(f); const cv = h('canvas'); cv.width = img.width; cv.height = img.height; cv.getContext('2d').drawImage(img, 0, 0); refs.push(canvasB64(cv, 1536)); draw(); }), 'addphoto') : null),
+    h('div', { class: 'chips wrap' }, ...['Photorealistic portrait, soft studio light, 85mm, ultra detailed', 'Product photo on a clean white background, soft shadow, 4K', 'Arabic calligraphy poster, gold on black, elegant', 'Cinematic landscape at golden hour, dramatic clouds', '3D cute character, Pixar style, pastel colors'].map((x) => chip(x.split(',')[0], false, () => { ta.value = x; }))));
+  draw();
+  const d = dialog(t('Create image', 'إنشاء صورة'), [ta, box], { el: h('div', { class: 'acts' }, h('button', { class: 'btn out', onclick: () => d.remove() }, t('Cancel', 'إلغاء')),
+    h('button', { class: 'btn pri', onclick: () => { const prompt = ta.value.trim(); if (!prompt) { ta.focus(); return; } Settings.set('genModel', model); Settings.set('genRatio', ratio); Settings.set('genRes', res); Settings.set('genLast', prompt); d.remove(); runGenerate(model, prompt, ratio, res, refs); } }, ic('generate'), t('Create', 'إنشاء'))) });
+  d.querySelector('.dialog')?.classList.add('wide');
+}
+async function runGenerate(model, prompt, ratio, res, refs) {
+  const c = client(); if (!c) return;
+  const m = GEN_MODELS.find((x) => x[0] === model) || GEN_MODELS[0];
+  const ctl = new AbortController(); const b = busy(t('Creating image…', 'جارٍ إنشاء الصورة…') + ' · ' + m[1], () => { ctl.abort(); b.close(); });
+  try {
+    const body = { prompt };
+    if (m[3]) { body.aspect_ratio = ratio; body.resolution = res; if (refs.length) body.reference_images = refs; }
+    else { body.aspect_ratio = (GEN_RATIOS.find((r) => r[0] === ratio) || GEN_RATIOS[0])[1]; body.resolution = res.toLowerCase(); }
+    const blob = await c.generate(m[2], body, b.status, ctl.signal);
+    if (ctl.signal.aborted) return; b.close();
+    await openFile(new File([blob], 'ai.png', { type: blob.type || 'image/png' }));
+    toast(t('Image created — edit it or save it', 'تم إنشاء الصورة — عدّلها أو احفظها'));
+  } catch (e) { b.close(); if (!ctl.signal.aborted) dialog(t('AI error', 'خطأ في الذكاء'), h('div', { style: { fontSize: '14px' } }, String(e.message || e)), { el: h('div', { class: 'acts' }, h('button', { class: 'btn pri', onclick: (ev) => ev.target.closest('.scrim').remove() }, 'OK')) }); }
+}
 async function renderHome() {
   S.editing = false; applyTheme();
   const grid = h('div', { class: 'grid' });
@@ -112,6 +182,7 @@ async function renderHome() {
       h('button', { onclick: () => pickImage(true) }, ic('camera'), t('Camera', 'الكاميرا')),
       h('button', { onclick: () => { S.pendingAuto = true; pickImage(false); } }, ic('auto'), t('AI Auto', 'تعديل ذكي')),
       h('button', { onclick: () => route('settings') }, ic('settings'), t('Settings', 'الإعدادات'))),
+    aiHub(),
     h('div', { class: 'row-h' }, h('h2', {}, t('Recent edits', 'التعديلات الأخيرة'))),
     grid,
     isStandalone() ? null : h('div', { class: 'install' }, h('b', {}, t('Install on iPhone: ', 'التثبيت على الآيفون: ')),
@@ -152,11 +223,12 @@ async function openSession(sess) {
   S.session = sess; S.params = normParams(clone(sess.params)); S.srcKey = sess.srcKey;
   sess.srcKeyOpen = sess.srcKey; sess.openParams = clone(sess.params);
   S.undo = []; S.redo = []; S.committed = snap();
-  S.tool = 'edit'; S.tab = 'light'; S.sheet = 1; S.selMask = null; S.mode = 'edit'; S.ctool = null; S.sel = null; S.rm.strokes = []; S.eraseCache = []; S.warpKey = ''; S.zoom = 1; S.ox = 0; S.oy = 0; S.preset = null; S.presetBase = null;
-  S.editing = true; S.geoKey = ''; S.segKey = ''; S.segCanvas = null; S.hasSubject = false;
+  S.tool = 'edit'; S.tab = 'light'; S.sheet = 1; S.selMask = null; S.mode = 'edit'; S.ctool = null; S.sel = null; S.rm.strokes = []; S.eraseCache = []; S.cloneCache = []; S.cc.src = null; S.cc.setting = true; S.warpKey = ''; S.zoom = 1; S.ox = 0; S.oy = 0; S.preset = null; S.presetBase = null;
+  S.editing = true; S.split = false; S.peek = false; S.hold = false; S.geoKey = ''; S.segKey = ''; S.segCanvas = null; S.hasSubject = false;
   renderEditor();
   await loadSource();
   if (S.pendingAuto) { S.pendingAuto = false; runAuto(); }
+  if (S.pendingAction) { const fn = S.pendingAction; S.pendingAction = null; setTimeout(fn, 250); }
 }
 
 async function loadSource() {
@@ -218,16 +290,17 @@ const selMask = () => S.params.masks.find((m) => m.id === S.selMask);
 // ------------------------------------------------------------------ rendering
 let rq = false;
 function requestRender() { if (rq) return; rq = true; requestAnimationFrame(() => { rq = false; doRender(); }); }
+function copyCanvas(c) { const o = document.createElement('canvas'); o.width = c.width; o.height = c.height; o.getContext('2d').drawImage(c, 0, 0); return o; }
 function doRender() {
   if (!S.img || !S.engine) return;
   const g = S.params.geometry, P = S.params;
   const key = JSON.stringify([S.srcKey, g.rot90, g.flipH, g.flipV, g.straighten, P.heal, Settings.get('previewSize')]);
   if (key !== S.geoKey) {
-    S.geoBase = applyHeal(buildGeoCanvas(S.img, g, Settings.get('previewSize')), P.heal);
+    S.geoOrig = buildGeoCanvas(S.img, g, Settings.get('previewSize')); S.geoBase = P.heal?.length ? applyHeal(copyCanvas(S.geoOrig), P.heal) : S.geoOrig;
     S.geoKey = key; S.eraseCache = []; S.warpKey = '';
     S.engine.stats = yccStats(S.geoBase);
   }
-  const er = eraseStage(S.geoBase, P.erase, S.eraseCache, 560);
+  const er = cloneStage(eraseStage(S.geoBase, P.erase, S.eraseCache, 560), P.clone, S.cloneCache || (S.cloneCache = []));
   const wkey = S.geoKey + '|' + JSON.stringify(P.warp);
   if (wkey !== S.warpKey || er !== S.warpSrc) {
     S.geo = applyWarp(er, P.warp); S.warpKey = wkey; S.warpSrc = er;
@@ -255,6 +328,32 @@ function eraseStage(base, ops, cache, cap) {
   return cur;
 }
 
+/** Clone stamp ops (geo uv): each stroke copies pixels from (point + offset) with a soft brush. */
+function cloneStage(base, ops, cache) {
+  let cur = base;
+  for (let i = 0; i < (ops || []).length; i++) {
+    const op = ops[i]; const k = JSON.stringify(op);
+    if (cache[i] && cache[i].k === k && cache[i].src === cur) { cur = cache[i].c; continue; }
+    cache.length = i;
+    const W = cur.width, H = cur.height, md = Math.min(W, H);
+    const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d'); x.drawImage(cur, 0, 0);
+    const t2 = document.createElement('canvas'); t2.width = W; t2.height = H; const tx = t2.getContext('2d');
+    strokeBrushMask(tx, op.pts, op.r * 2 * md / W, op.hard ?? 60, W, H);
+    tx.globalCompositeOperation = 'source-in'; tx.drawImage(cur, -op.dx * W, -op.dy * H);
+    x.drawImage(t2, 0, 0);
+    cache[i] = { k, src: cur, c }; cur = c;
+  }
+  if (cache.length > (ops || []).length) cache.length = (ops || []).length;
+  return cur;
+}
+function strokeBrushMask(tx, pts, size, hard, W, H) {
+  const sz = size * W; const soft = (1 - hard / 100) * sz * 0.7; const off = soft > 0.5 ? 100000 : 0;
+  tx.lineCap = 'round'; tx.lineJoin = 'round'; tx.strokeStyle = '#fff'; tx.fillStyle = '#fff'; tx.lineWidth = Math.max(1, sz - soft);
+  if (off) { tx.shadowColor = '#fff'; tx.shadowBlur = soft; tx.shadowOffsetX = off; }
+  tx.beginPath(); for (let i = 0; i < pts.length; i += 2) { const px = pts[i] * W - off, py = pts[i + 1] * H; i ? tx.lineTo(px, py) : tx.moveTo(px, py); }
+  if (pts.length <= 2) { tx.arc(pts[0] * W - off, pts[1] * H, tx.lineWidth / 2, 0, 7); tx.fill(); } else tx.stroke();
+  tx.shadowColor = 'transparent'; tx.shadowBlur = 0; tx.shadowOffsetX = 0;
+}
 function ensureSegmentation() {
   const g = S.params.geometry;
   const key = JSON.stringify([S.srcKey, g.rot90, g.flipH, g.flipV, g.straighten]);
@@ -340,7 +439,7 @@ function renderEditor() {
   S.geoKey = ''; S.segKey = '';
   beforeEl = h('canvas', { class: 'before' }); glEl = canvas; canvas.classList.add('photo');
   bgEl = h('canvas', { class: 'bg' }); layersEl = h('canvas', { class: 'lay' });
-  stageEl = h('div', { class: 'stage' }, bgEl, canvas, beforeEl, layersEl);
+  stageEl = h('div', { class: 'stage' }, bgEl, canvas, layersEl, beforeEl);
   overlayEl = h('canvas', { class: 'overlay' });
   layersBtn = h('button', { class: 'layersbtn', 'aria-label': t('Layers', 'الطبقات'), onclick: () => { S.layersOpen = !S.layersOpen; renderLayersPanel(); } }, ic('layers'));
   layersPanel = h('div', { class: 'lpanel' });
@@ -391,7 +490,7 @@ function setupSheet() {
 
 // ---------- tool bar / tabs
 const TOOLS = [['presets', 'presets'], ['remove', 'heal'], ['retouch', 'face'], ['crop', 'crop'], ['edit', 'tune'], ['mask', 'mask', 1], ['ai', 'ai', 1]];
-const CTOOLS = [['text', 'text', 'Text', 'نص'], ['photo', 'addphoto', 'Add photo', 'إضافة صورة'], ['sticker', 'sticker', 'Sticker', 'ملصق'], ['shapes', 'shapes', 'Shape', 'شكل'], ['draw', 'draw', 'Draw', 'رسم'], ['canvas', 'canvas', 'Canvas', 'الإطار'], ['warp', 'warp', 'Warp', 'تشويه'], ['tools', 'tools', 'Tools', 'أدوات']];
+const CTOOLS = [['text', 'text', 'Text', 'نص'], ['photo', 'addphoto', 'Add photo', 'إضافة صورة'], ['sticker', 'sticker', 'Sticker', 'ملصق'], ['shapes', 'shapes', 'Shape', 'شكل'], ['draw', 'draw', 'Draw', 'رسم'], ['clone', 'clone', 'Clone', 'استنساخ'], ['canvas', 'canvas', 'Canvas', 'الإطار'], ['warp', 'warp', 'Warp', 'تشويه'], ['tools', 'tools', 'Tools', 'أدوات']];
 function renderTools() {
   const toggle = h('button', { class: 'tool mode' + (S.mode === 'creative' ? ' cr' : ''), 'aria-label': S.mode === 'edit' ? t('Creative tools', 'أدوات الإبداع') : t('Photo edit tools', 'أدوات تعديل الصورة'), onclick: () => setMode(S.mode === 'edit' ? 'creative' : 'edit') }, h('span', { class: 'mbub' }, ic(S.mode === 'edit' ? 'shapes' : 'tune')));
   if (S.mode === 'edit') {
@@ -423,11 +522,18 @@ function selectTool(id) {
 }
 function selectCTool(id) {
   if (S.ctool === id && !S.sel) { S.sheet = S.sheet ? 0 : 1; applySheet(); return; }
-  S.ctool = id; S.sel = null; S.ltab = null; if (!S.sheet) S.sheet = 1;
+  S.ctool = id; S.sel = null; S.ltab = null; if (!S.sheet) S.sheet = 1; if (id !== 'draw' && S.layersOpen) S.layersOpen = false;
   if (id === 'text') { editText(null); }
   else if (id === 'photo') { pickFile((f) => addPhotoLayer(f)); }
-  else if (id === 'draw') { const d = S.params.layers.findLast?.((l) => l.type === 'draw'); if (d) S.sel = d.id; }
-  renderTools(); renderTabs(); refreshPanel(); applySheet(); drawOverlay();
+  else if (id === 'draw') { const d = S.params.layers.findLast?.((l) => l.type === 'draw'); if (d) S.sel = d.id; S.dtab = S.dtab && S.dtab !== 'done' ? S.dtab : 'brush'; S.layersOpen = true; }
+  else if (id === 'clone') { if (!S.cc.src) S.cc.setting = true; if (!S.params.clone.length && !S.cc.src) toast(t('Tap the photo to set the source point', 'انقر على الصورة لتحديد نقطة المصدر')); }
+  renderTools(); renderTabs(); refreshPanel(); applySheet(); drawOverlay(); renderLayersPanel();
+}
+/** ✓ in the draw tool: back to the general creative view with every layer (incl. the drawing) listed. */
+function finishDraw() {
+  const d = S.params.layers.filter((l) => l.type === 'draw' && !l.strokes.length); if (d.length) S.params.layers = S.params.layers.filter((l) => !d.includes(l));
+  commit(); S.ctool = null; S.sel = null; S.dtab = null; S.layersOpen = true; cursor = null;
+  renderTools(); renderTabs(); refreshPanel(); applySheet(); drawLayersPreview(); drawOverlay(); renderLayersPanel();
 }
 function selectLayer(id) {
   S.sel = id; const Ly = selLayer();
@@ -438,12 +544,12 @@ function selectLayer(id) {
 function addLayer(Ly) { S.params.layers.push(Ly); commit(); drawLayersPreview(); selectLayer(Ly.id); }
 function deleteLayer(id) { S.params.layers = S.params.layers.filter((l) => l.id !== id); S.sel = null; commit(); drawLayersPreview(); selectLayer(null); }
 function updLayer(end = false) { drawLayersPreview(); drawOverlay(); if (end) commit(); }
-async function addPhotoLayer(file, replace = null) {
+async function addPhotoLayer(file, replace = null, width = 0.6) {
   const key = 'asset_' + uid(); await Store.putBlob(key, file); S.session.blobs.push(key);
   const img = await loadImage(file); S.assets.set(key, img);
   const asp = img.height / img.width;
   if (replace) { replace.asset = key; replace.aspect = asp; replace.orig = null; updLayer(true); refreshPanel(); return; }
-  const C = S.comp; const L = newImage(key, asp); const maxW = Math.min(0.6, 0.6 * C.H / (C.W * asp)); L.w = maxW;
+  const C = S.comp; const L = newImage(key, asp); const maxW = Math.min(width, width * C.H / (C.W * asp)); L.w = maxW;
   addLayer(L);
 }
 document.fonts?.addEventListener?.('loadingdone', () => { if (S.editing) { drawLayersPreview(); drawOverlay(); } });
@@ -462,28 +568,66 @@ async function loadUserFonts() {
   await ensureAssets();
 }
 
-// ---------- layers panel (right side, like a layer stack)
+// ---------- layers panel (right side, like a layer stack). Drag the ⋮⋮ grip to reorder.
 function renderLayersPanel() {
   if (!layersPanel) return;
+  if (S.lpDrag) return; // don't rebuild while a row is being dragged
   layersPanel.classList.toggle('open', S.layersOpen && S.mode === 'creative');
   layersBtn?.classList.toggle('on', S.layersOpen);
   if (!S.layersOpen) return;
   const C = S.comp; if (!C) return;
-  const items = [...S.params.layers].reverse().map((Ly) => {
+  const drawOnly = S.ctool === 'draw';
+  const disp = [...S.params.layers].reverse().filter((l) => !drawOnly || l.type === 'draw');
+  const rows = disp.map((Ly) => {
     const c = h('canvas', { class: 'lthumb' }); const tw = 64, th = Math.round(64 * C.H / C.W); c.width = tw; c.height = th;
-    const x = c.getContext('2d'); x.scale(tw / C.W, th / C.H); renderLayer(x, { ...Ly, hidden: false }, C.W, C.H, S.assets);
-    const i = S.params.layers.indexOf(Ly);
-    return h('div', { class: 'litem' + (Ly.id === S.sel ? ' on' : ''), onclick: () => selectLayer(Ly.id === S.sel ? null : Ly.id) }, c,
+    const x = c.getContext('2d'); x.scale(tw / C.W, th / C.H); renderLayer(x, { ...Ly, hidden: false, blend: 'source-over' }, C.W, C.H, S.assets);
+    const grip = h('div', { class: 'lgrip', 'aria-label': t('Drag to reorder', 'اسحب لتغيير الترتيب') }, ic('drag'));
+    const row = h('div', { class: 'litem' + (Ly.id === S.sel ? ' on' : '') + (Ly.hidden ? ' off' : ''), onclick: () => { if (S.lpMoved) return; if (drawOnly) { S.sel = Ly.id; refreshPanel(); renderLayersPanel(); drawOverlay(); return; } selectLayer(Ly.id === S.sel ? null : Ly.id); } }, grip, c,
       h('div', { class: 'lacts' },
         h('button', { onclick: (e) => { e.stopPropagation(); Ly.hidden = !Ly.hidden; updLayer(true); renderLayersPanel(); } }, ic(Ly.hidden ? 'eyeoff' : 'eye')),
-        h('button', { onclick: (e) => { e.stopPropagation(); Ly.locked = !Ly.locked; commit(); renderLayersPanel(); drawOverlay(); } }, ic(Ly.locked ? 'lock' : 'unlock')),
-        h('button', { disabled: i >= S.params.layers.length - 1, onclick: (e) => { e.stopPropagation(); moveLayer(Ly, 1); } }, ic('front')),
-        h('button', { disabled: i <= 0, onclick: (e) => { e.stopPropagation(); moveLayer(Ly, -1); } }, ic('backward'))));
+        h('button', { onclick: (e) => { e.stopPropagation(); Ly.locked = !Ly.locked; commit(); renderLayersPanel(); drawOverlay(); } }, ic(Ly.locked ? 'lock' : 'unlock'))));
+    grip.addEventListener('pointerdown', (e) => startRowDrag(e, row, disp, Ly));
+    return row;
   });
+  const sel = selLayer();
+  const foot = sel && disp.includes(sel) ? h('div', { class: 'lfoot' },
+    h('input', { type: 'range', min: 0, max: 100, value: sel.opacity ?? 100, 'aria-label': t('Opacity', 'الشفافية'), oninput: (e) => { sel.opacity = +e.target.value; updLayer(); }, onchange: () => { commit(); refreshPanel(); } }),
+    h('div', { class: 'lfacts' },
+      h('button', { onclick: () => { const c = JSON.parse(JSON.stringify(sel)); c.id = uid(); if (c.type !== 'draw') { c.x = Math.min(0.95, c.x + 0.04); c.y = Math.min(0.95, c.y + 0.04); } S.params.layers.splice(S.params.layers.indexOf(sel) + 1, 0, c); commit(); drawLayersPreview(); if (drawOnly) { S.sel = c.id; renderLayersPanel(); } else selectLayer(c.id); } }, ic('dup')),
+      h('button', { onclick: () => { if (drawOnly) { S.params.layers = S.params.layers.filter((l) => l !== sel); S.sel = null; commit(); drawLayersPreview(); refreshPanel(); renderLayersPanel(); } else deleteLayer(sel.id); } }, ic('trash')))) : null;
+  const addDraw = drawOnly ? h('button', { class: 'litem add', onclick: () => { const L = newDraw(); S.params.layers.push(L); S.sel = L.id; commit(); refreshPanel(); renderLayersPanel(); } }, ic('plus'), h('small', {}, t('New', 'جديد'))) : null;
   const bgc = h('canvas', { class: 'lthumb' }); bgc.width = 64; bgc.height = Math.round(64 * C.H / C.W);
   try { const x = bgc.getContext('2d'); x.drawImage(bgEl.style.display === 'block' ? bgEl : glEl, 0, 0, bgc.width, bgc.height); if (bgEl.style.display === 'block') x.drawImage(glEl, C.x / C.W * 64, C.y / C.H * bgc.height, C.w / C.W * 64, C.h / C.H * bgc.height); } catch {}
-  layersPanel.replaceChildren(h('div', { class: 'lhead' }, ic('layers'), t('Layers', 'الطبقات')), h('div', { class: 'llist' }, ...items,
-    h('div', { class: 'litem bgi', onclick: () => selectCTool('canvas') }, bgc, h('small', {}, t('Background', 'الخلفية')), h('div', { class: 'lacts' }, ic('lock')))));
+  layersPanel.replaceChildren(h('div', { class: 'lhead' }, ic(drawOnly ? 'draw' : 'layers'), drawOnly ? t('Drawing', 'الرسم') : t('Layers', 'الطبقات')), h('div', { class: 'llist' }, addDraw, ...rows,
+    drawOnly ? null : h('div', { class: 'litem bgi', onclick: () => selectCTool('canvas') }, bgc, h('small', {}, t('Background', 'الخلفية')), h('div', { class: 'lacts' }, ic('lock')))), ...(foot ? [foot] : []));
+}
+function startRowDrag(e, row, disp, Ly) {
+  e.preventDefault(); e.stopPropagation();
+  const list = row.parentElement; const rows = [...list.querySelectorAll('.litem:not(.bgi):not(.add)')];
+  const rects = rows.map((r) => r.getBoundingClientRect()); const i0 = rows.indexOf(row); const y0 = e.clientY;
+  let target = i0; S.lpDrag = true; S.lpMoved = false; row.classList.add('drag');
+  const grip = e.currentTarget; grip.setPointerCapture(e.pointerId);
+  const mv = (ev) => {
+    const dy = ev.clientY - y0; if (Math.abs(dy) > 3) S.lpMoved = true;
+    row.style.transform = `translateY(${dy}px)`;
+    const cy = rects[i0].top + rects[i0].height / 2 + dy; target = 0;
+    for (let k = 0; k < rects.length; k++) if (cy > rects[k].top + rects[k].height / 2) target = k; if (cy < rects[0].top + rects[0].height / 2) target = 0;
+    const hgt = rects[i0].height + 4;
+    rows.forEach((r, k) => { if (r === row) return; r.style.transform = (k > i0 && k <= target) ? `translateY(${-hgt}px)` : (k < i0 && k >= target) ? `translateY(${hgt}px)` : ''; });
+  };
+  const up = () => {
+    grip.removeEventListener('pointermove', mv); grip.removeEventListener('pointerup', up); grip.removeEventListener('pointercancel', up);
+    rows.forEach((r) => { r.style.transform = ''; }); row.classList.remove('drag'); S.lpDrag = false;
+    if (target !== i0) {
+      // the panel shows front → back; put the reordered rows back into the slots they occupied
+      const order = disp.slice(); order.splice(i0, 1); order.splice(target, 0, Ly);
+      const slots = disp.map((l) => S.params.layers.indexOf(l)).sort((a, b) => b - a);
+      slots.forEach((si, k) => { S.params.layers[si] = order[k]; });
+      commit(); drawLayersPreview();
+    }
+    renderLayersPanel(); setTimeout(() => { S.lpMoved = false; }, 50);
+  };
+  grip.addEventListener('pointermove', mv); grip.addEventListener('pointerup', up); grip.addEventListener('pointercancel', up);
 }
 function moveLayer(Ly, dir) {
   const a = S.params.layers, i = a.indexOf(Ly), j = i + dir; if (j < 0 || j >= a.length) return;
@@ -492,24 +636,27 @@ function moveLayer(Ly, dir) {
 
 const TABS = [['light', 'light', 'Light', 'الإضاءة'], ['color', 'color', 'Color', 'اللون'], ['blur', 'blur', 'Blur', 'تمويه'], ['effects', 'effects', 'Effects', 'تأثيرات'], ['detail', 'detail', 'Detail', 'التفاصيل'], ['optics', 'optics', 'Optics', 'البصريات'], ['profile', 'profile', 'Profile', 'الملف']];
 const LTABS = {
-  text: [['edit', 'text', 'Edit', 'تعديل'], ['font', 'font', 'Font', 'الخط'], ['color', 'palette', 'Color', 'اللون'], ['highlight', 'highlight', 'Highlight', 'تظليل'], ['stroke', 'strokeT', 'Stroke', 'حدود'], ['spacing', 'spacing', 'Spacing', 'التباعد'], ['shadow', 'shadow', 'Shadow', 'ظل'], ['bend', 'bend', 'Bend', 'انحناء'], ['format', 'align', 'Format', 'تنسيق'], ['size', 'fsize', 'Size', 'الحجم'], ['opacity', 'opacity', 'Opacity', 'الشفافية'], ['blend', 'blend', 'Blend', 'دمج'], ['arrange', 'dup', 'Arrange', 'ترتيب']],
-  image: [['replace', 'replace', 'Replace', 'استبدال'], ['opacity', 'opacity', 'Opacity', 'الشفافية'], ['cutout', 'cut', 'Remove BG', 'إزالة الخلفية'], ['border', 'border', 'Border', 'إطار'], ['shadow', 'shadow', 'Shadow', 'ظل'], ['size', 'fsize', 'Size', 'الحجم'], ['blend', 'blend', 'Blend', 'دمج'], ['arrange', 'dup', 'Arrange', 'ترتيب']],
-  shape: [['shape', 'shapes', 'Shape', 'الشكل'], ['color', 'palette', 'Color', 'اللون'], ['outline', 'border', 'Outline', 'حدود'], ['shadow', 'shadow', 'Shadow', 'ظل'], ['size', 'fsize', 'Size', 'الحجم'], ['opacity', 'opacity', 'Opacity', 'الشفافية'], ['blend', 'blend', 'Blend', 'دمج'], ['arrange', 'dup', 'Arrange', 'ترتيب']],
+  text: [['edit', 'text', 'Edit', 'تعديل'], ['font', 'font', 'Font', 'الخط'], ['color', 'palette', 'Color', 'اللون'], ['highlight', 'highlight', 'Highlight', 'تظليل'], ['stroke', 'strokeT', 'Stroke', 'حدود'], ['spacing', 'spacing', 'Spacing', 'التباعد'], ['shadow', 'shadow', 'Shadow', 'ظل'], ['bend', 'bend', 'Bend', 'انحناء'], ['format', 'align', 'Format', 'تنسيق'], ['size', 'fsize', 'Size', 'الحجم'], ['opacity', 'opacity', 'Opacity', 'الشفافية'], ['blend', 'blend', 'Blend', 'دمج'], ['adjust', 'tune', 'Adjust', 'ضبط'], ['eraser', 'eraser', 'Eraser', 'ممحاة'], ['arrange', 'dup', 'Arrange', 'ترتيب']],
+  image: [['replace', 'replace', 'Replace', 'استبدال'], ['cutout', 'cut', 'Remove BG', 'إزالة الخلفية'], ['adjust', 'tune', 'Adjust', 'ضبط'], ['eraser', 'eraser', 'Eraser', 'ممحاة'], ['crop', 'shapes', 'Shape crop', 'قص بشكل'], ['opacity', 'opacity', 'Opacity', 'الشفافية'], ['blend', 'blend', 'Blend', 'دمج'], ['border', 'border', 'Border', 'إطار'], ['shadow', 'shadow', 'Shadow', 'ظل'], ['size', 'fsize', 'Size', 'الحجم'], ['arrange', 'dup', 'Arrange', 'ترتيب']],
+  shape: [['shape', 'shapes', 'Shape', 'الشكل'], ['color', 'palette', 'Color', 'اللون'], ['size', 'fsize', 'Size', 'الحجم'], ['outline', 'border', 'Outline', 'حدود'], ['eraser', 'eraser', 'Eraser', 'ممحاة'], ['adjust', 'tune', 'Adjust', 'ضبط'], ['shadow', 'shadow', 'Shadow', 'ظل'], ['opacity', 'opacity', 'Opacity', 'الشفافية'], ['blend', 'blend', 'Blend', 'دمج'], ['arrange', 'dup', 'Arrange', 'ترتيب']],
 };
 const CTABS = { canvas: [['ratio', 'ratio', 'Ratio', 'النسبة'], ['bgcolor', 'palette', 'Color', 'اللون'], ['bg', 'wallpaper', 'Background', 'الخلفية'], ['bgimage', 'gallery', 'Image', 'صورة'], ['frame', 'border', 'Frame', 'الإطار']],
   warp: [['warp', 'warp', 'Warp', 'تشويه'], ['swirlccw', 'swirlccw', 'Swirl ↺', 'دوامة ↺'], ['swirlcw', 'swirlcw', 'Swirl ↻', 'دوامة ↻'], ['squeeze', 'squeeze', 'Squeeze', 'ضغط'], ['inflate', 'inflate', 'Inflate', 'تضخيم'], ['restore', 'restore', 'Restore', 'استعادة']],
-  draw: [['brush', 'brush', 'Brush', 'فرشاة'], ['eraser', 'eraser', 'Eraser', 'ممحاة'], ['color', 'palette', 'Color', 'اللون'], ['opts', 'tune', 'Size', 'الحجم']] };
+  draw: [['done', 'check', 'Done', 'تم'], ['brush', 'brush', 'Brushes', 'الفرش'], ['color', 'palette', 'Color', 'اللون'], ['opts', 'tune', 'Size', 'الحجم'], ['eraser', 'eraser', 'Eraser', 'ممحاة'], ['dlayers', 'layers', 'Draw layers', 'طبقات الرسم']],
+  clone: [['source', 'pick', 'Set source', 'تحديد المصدر'], ['opts', 'tune', 'Brush', 'الفرشاة']] };
+function keepScroll(el, fn) { const v = el.scrollLeft; fn(); if (v) el.scrollLeft = v; }
 function renderTabs() {
   if (S.mode === 'creative') {
     const Ly = selLayer();
     let list = null, cur = null, onSel = null;
-    if (Ly && LTABS[Ly.type]) { list = LTABS[Ly.type]; cur = S.ltab; onSel = (id) => { if (S.ltab === id && S.sheet) S.sheet = 0; else { S.ltab = id; S.sheet = 1; } if (id === 'edit' && Ly.type === 'text') editText(Ly); if (id === 'replace') pickFile((f) => addPhotoLayer(f, Ly)); }; }
+    if (Ly && LTABS[Ly.type]) { list = LTABS[Ly.type]; cur = S.ltab; onSel = (id) => { cursor = null; if (S.ltab === id && S.sheet) S.sheet = 0; else { S.ltab = id; S.sheet = 1; } if (id === 'edit' && Ly.type === 'text') editText(Ly); if (id === 'replace') pickFile((f) => addPhotoLayer(f, Ly)); }; }
     else if (S.ctool === 'canvas') { list = CTABS.canvas; cur = S.ctab || 'ratio'; onSel = (id) => { S.ctab = id; S.sheet = 1; if (id === 'bgimage') pickFile(async (f) => { const key = 'asset_' + uid(); await Store.putBlob(key, f); S.session.blobs.push(key); S.assets.set(key, await loadImage(f)); Object.assign(S.params.canvas, { bg: 'image', asset: key, ratio: S.params.canvas.ratio || 1 }); requestRender(); commit(); refreshPanel(); }); }; }
     else if (S.ctool === 'warp') { list = CTABS.warp; cur = S.wcfg.mode; onSel = (id) => { S.wcfg.mode = id; S.sheet = 1; }; }
-    else if (S.ctool === 'draw') { list = CTABS.draw; cur = S.dtab || (S.dcfg.erase ? 'eraser' : 'brush'); onSel = (id) => { S.dtab = id; if (id === 'brush') S.dcfg.erase = false; if (id === 'eraser') S.dcfg.erase = true; S.sheet = 1; }; }
+    else if (S.ctool === 'draw') { list = CTABS.draw; cur = S.dtab || (S.dcfg.erase ? 'eraser' : 'brush'); onSel = (id) => { if (id === 'done') { finishDraw(); return; } S.dtab = id; if (id === 'brush') S.dcfg.erase = false; if (id === 'eraser') S.dcfg.erase = true; S.sheet = 1; }; }
+    else if (S.ctool === 'clone') { list = CTABS.clone; cur = S.cc.setting ? 'source' : 'opts'; onSel = (id) => { S.cc.setting = id === 'source'; if (id === 'source') toast(t('Tap the photo where to copy from', 'انقر على المكان الذي تريد النسخ منه')); S.sheet = 1; drawOverlay(); }; }
     if (!list) { tabsEl.style.display = 'none'; return; }
     tabsEl.style.display = '';
-    tabsEl.replaceChildren(...list.map(([id, icn, en, ar]) => h('button', { class: 'tab' + (cur === id ? ' on' : ''), onclick: () => { onSel(id); renderTabs(); refreshPanel(); applySheet(); } }, ic(icn), t(en, ar))));
+    keepScroll(tabsEl, () => tabsEl.replaceChildren(...list.map(([id, icn, en, ar]) => h('button', { class: 'tab' + (cur === id ? ' on' : ''), onclick: () => { onSel(id); renderTabs(); refreshPanel(); applySheet(); } }, ic(icn), t(en, ar)))));
     return;
   }
   if (S.tool !== 'edit') { tabsEl.style.display = 'none'; return; }
@@ -578,7 +725,13 @@ function layoutComp() {
   const on = !plain && !!S.params.canvas.ratio;
   bgEl.style.display = on ? 'block' : 'none';
   if (on) { if (bgEl.width !== C.W || bgEl.height !== C.H) { bgEl.width = C.W; bgEl.height = C.H; } const x = bgEl.getContext('2d'); x.clearRect(0, 0, C.W, C.H); drawBackground(x, C, S.params.canvas, c, S.assets); }
-  drawLayersPreview();
+  S.baseDirty = true; drawLayersPreview();
+}
+const needsBase = () => S.params.layers.some((l) => !l.hidden && ((l.blend && l.blend !== 'source-over') || (l.type === 'draw' && l.strokes.some((s) => s.brush === 'mosaic' && !s.erase))));
+function baseCanvas(C) {
+  const b = document.createElement('canvas'); b.width = C.W; b.height = C.H; const x = b.getContext('2d');
+  if (S.params.canvas.ratio) drawBackground(x, C, S.params.canvas, S.engine.canvas, S.assets);
+  drawPhoto(x, C, S.params.canvas, S.engine.canvas); return b;
 }
 function drawLayersPreview() {
   if (!layersEl || !S.comp) return;
@@ -586,6 +739,8 @@ function drawLayersPreview() {
   layersEl.style.display = show ? 'block' : 'none'; if (!show) return;
   if (layersEl.width !== C.W || layersEl.height !== C.H) { layersEl.width = C.W; layersEl.height = C.H; }
   const x = layersEl.getContext('2d'); x.clearRect(0, 0, C.W, C.H);
+  // blend modes and the mosaic pen need the photo underneath: draw background + photo into the same canvas first
+  if (needsBase()) { if (S.baseDirty || !S.base || S.base.width !== C.W || S.base.height !== C.H) { S.base = baseCanvas(C); S.baseDirty = false; } setLayerBase(S.base); x.drawImage(S.base, 0, 0); }
   drawLayers(x, C.W, C.H, S.params.layers, S.assets);
   if (S.layersOpen) renderLayersPanel();
 }
@@ -595,7 +750,7 @@ function drawBefore() {
   beforeEl.style.display = show ? 'block' : 'none';
   if (!show) return;
   const c = S.tool === 'crop' ? { l: 0, t: 0, r: 1, b: 1 } : S.params.geometry.crop;
-  const g = S.geo; const sw = (c.r - c.l) * g.width, sh = (c.b - c.t) * g.height;
+  const g = S.geoOrig || S.geo; const sw = (c.r - c.l) * g.width, sh = (c.b - c.t) * g.height;
   if (beforeEl.width !== Math.round(sw) || beforeEl.height !== Math.round(sh)) { beforeEl.width = Math.round(sw); beforeEl.height = Math.round(sh); }
   beforeEl.getContext('2d').drawImage(g, c.l * g.width, c.t * g.height, sw, sh, 0, 0, beforeEl.width, beforeEl.height);
   beforeEl.style.clipPath = (S.split && !S.peek && !S.hold) ? `inset(0 ${(1 - S.splitPos) * 100}% 0 0)` : 'none';
@@ -616,6 +771,16 @@ function drawOverlay() {
     label(x, t('Before', 'قبل'), 30, 18); label(x, t('After', 'بعد'), f.W - 30, 18);
   }
   if (S.peek || S.hold) label(x, t('Original', 'الأصل'), f.W / 2, 18);
+  const mh = maskHandles();
+  const kb = (p, c = '#1e7bf2', r = 9) => { x.fillStyle = c; x.beginPath(); x.arc(p.x, p.y, r, 0, 7); x.fill(); x.strokeStyle = '#fff'; x.lineWidth = 2; x.stroke(); };
+  if (mh && mh.m.type === 'radial') { kb(mh.kr, '#fff', 7); kb(mh.kt, '#fff', 7); }
+  if (mh && mh.m.type === 'linear') {
+    x.strokeStyle = '#fff'; x.lineWidth = 1.5; x.beginPath(); x.moveTo(mh.line[0].x, mh.line[0].y); x.lineTo(mh.line[1].x, mh.line[1].y); x.stroke();
+    x.setLineDash([8, 6]); x.strokeStyle = '#ffffffaa';
+    for (const b of [mh.b1, mh.b2]) { x.beginPath(); x.moveTo(b.x - mh.ux * 2000, b.y - mh.uy * 2000); x.lineTo(b.x + mh.ux * 2000, b.y + mh.uy * 2000); x.stroke(); }
+    x.setLineDash([]); x.beginPath(); x.moveTo(mh.p.x, mh.p.y); x.lineTo(mh.krot.x, mh.krot.y); x.stroke();
+    kb(mh.p); kb(mh.krot, '#fff', 8);
+  }
   const m = selMask();
   if (S.tool === 'mask' && m && m.type === 'radial') {
     const c0 = S.tool === 'crop' ? { l: 0, t: 0, r: 1, b: 1 } : S.params.geometry.crop;
@@ -643,6 +808,12 @@ function drawOverlay() {
     x.save(); x.setTransform(1, 0, 0, 1, 0, 0); x.globalAlpha = 0.5; x.drawImage(tmp, 0, 0); x.restore();
   }
   if (S.mode === 'creative' && S.tool !== 'crop') drawSelection(x);
+  if (S.mode === 'creative' && S.ctool === 'clone' && S.cc.src) {
+    const op = S.cloneLive ? S.params.clone.at(-1) : null; const cr = S.params.geometry.crop;
+    const su = op ? op.pts.at(-2) + op.dx : S.cc.src[0], sv = op ? op.pts.at(-1) + op.dy : S.cc.src[1];
+    const q = fromUV((su - cr.l) / (cr.r - cr.l), (sv - cr.t) / (cr.b - cr.t));
+    x.strokeStyle = '#000a'; x.lineWidth = 4; x.beginPath(); x.arc(q.x, q.y, 14, 0, 7); x.stroke(); x.strokeStyle = '#4dd2ff'; x.lineWidth = 2; x.beginPath(); x.arc(q.x, q.y, 14, 0, 7); x.moveTo(q.x - 20, q.y); x.lineTo(q.x + 20, q.y); x.moveTo(q.x, q.y - 20); x.lineTo(q.x, q.y + 20); x.stroke();
+  }
   if (cursor) {
     const r = Math.max(4, cursorRadius());
     x.strokeStyle = '#000a'; x.lineWidth = 3; x.beginPath(); x.arc(cursor.x, cursor.y, r, 0, 7); x.stroke();
@@ -652,6 +823,8 @@ function drawOverlay() {
 }
 function cursorRadius() {
   const pd = photoDisp(), f = fitRect();
+  if (isLayerErase()) return S.lm.size / 100 * 0.2 * Math.min(S.comp.W, S.comp.H) / 2 * f.dw * S.zoom / S.comp.W;
+  if (S.mode === 'creative' && S.ctool === 'clone') { const g = S.geo, cr = S.params.geometry.crop; return S.cc.size / 100 * 0.15 * Math.min(g.width, g.height) / g.width / (cr.r - cr.l) * pd.dw * S.zoom; }
   if (S.mode === 'creative' && S.ctool === 'draw') return S.dcfg.size / 100 * 0.1 * f.dw * S.zoom / 2;
   if (S.mode === 'creative' && S.ctool === 'warp') { const g = S.geo, cr = S.params.geometry.crop; return S.wcfg.size / 100 * 0.3 * Math.min(g.width, g.height) / g.width / (cr.r - cr.l) * pd.dw * S.zoom; }
   if (S.tool === 'remove') return rmRadiusPx() / S.engine.canvas.width * pd.dw * S.zoom;
@@ -662,7 +835,31 @@ const selLayer = () => S.params.layers.find((l) => l.id === S.sel);
 function handlePts() {
   const Ly = selLayer(); if (!Ly || Ly.type === 'draw' || !S.comp) return null;
   const C = S.comp; const cs = layerCorners(Ly, C.W, C.H, S.assets).map(([a, b]) => fromCompUV(a / C.W, b / C.H));
-  return { cs, del: cs[0], rot: cs[1], scale: cs[2], Ly };
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  return { cs, del: cs[0], rot: cs[1], scale: cs[2], Ly, sides: [mid(cs[0], cs[1]), mid(cs[1], cs[2]), mid(cs[2], cs[3]), mid(cs[3], cs[0])] };
+}
+/** Stretches a layer along its own x (horiz) or y axis by ratio r. */
+function resizeLayerAxis(Ly, horiz, r) {
+  r = Math.max(0.02, Math.min(50, r)); const cl = (v, a, b) => Math.max(a, Math.min(b, v));
+  if (Ly.type === 'text') { if (horiz) Ly.sx = cl((Ly.sx || 1) * r, 0.1, 10); else Ly.sy = cl((Ly.sy || 1) * r, 0.1, 10); }
+  else if (Ly.type === 'image') { if (horiz) { const w0 = Ly.w; Ly.w = cl(Ly.w * r, 0.02, 4); Ly.sy = cl((Ly.sy || 1) * w0 / Ly.w, 0.05, 20); } else Ly.sy = cl((Ly.sy || 1) * r, 0.05, 20); }
+  else if (Ly.type === 'shape') { if (horiz) Ly.w = cl(Ly.w * r, 0.01, 4); else Ly.h = cl(Ly.h * r, 0.01, 4); }
+}
+/** Screen handles of the selected radial / linear mask. */
+function maskHandles() {
+  const m = selMask(); if (!m || S.tool !== 'mask' || S.mode !== 'edit' || !S.geo || (m.type !== 'radial' && m.type !== 'linear')) return null;
+  const c0 = S.params.geometry.crop; const pd = photoDisp();
+  const toS = (gu, gv) => fromUV((gu - c0.l) / (c0.r - c0.l), (gv - c0.t) / (c0.b - c0.t));
+  if (m.type === 'radial') {
+    const p = toS(m.cx, m.cy); const rx = m.rx / (c0.r - c0.l) * pd.dw * S.zoom, ry = m.ry * (S.geo.width / S.geo.height) / (c0.b - c0.t) * pd.dh * S.zoom;
+    return { m, p, rx, ry, kr: { x: p.x + rx, y: p.y }, kt: { x: p.x, y: p.y - ry } };
+  }
+  const a = m.angle * Math.PI / 180, dx = Math.cos(a), dy = Math.sin(a);
+  const gu = 0.5 + (m.position - 0.5) * dx, gv = 0.5 + (m.position - 0.5) * dy; const p = toS(gu, gv);
+  const q1 = toS(gu - dy * 2, gv + dx * 2), q2 = toS(gu + dy * 2, gv - dx * 2);
+  const hw = Math.max(0.01, m.width) / 2; const b1 = toS(gu - dx * hw, gv - dy * hw), b2 = toS(gu + dx * hw, gv + dy * hw);
+  const L = Math.hypot(q1.x - p.x, q1.y - p.y) || 1; const ux = (q1.x - p.x) / L, uy = (q1.y - p.y) / L;
+  return { m, p, gu, gv, line: [q1, q2], b1, b2, ux, uy, krot: { x: p.x + ux * 70, y: p.y + uy * 70 } };
 }
 function drawSelection(x) {
   const hp = handlePts(); if (!hp) return;
@@ -676,7 +873,12 @@ function drawSelection(x) {
     else { x.moveTo(p.x - 5, p.y - 5); x.lineTo(p.x + 5, p.y + 5); x.moveTo(p.x - 5, p.y - 5); x.lineTo(p.x - 5, p.y - 1); x.moveTo(p.x - 5, p.y - 5); x.lineTo(p.x - 1, p.y - 5); x.moveTo(p.x + 5, p.y + 5); x.lineTo(p.x + 5, p.y + 1); x.moveTo(p.x + 5, p.y + 5); x.lineTo(p.x + 1, p.y + 5); }
     x.stroke();
   };
-  if (!hp.Ly.locked) { knob(hp.del, 'x'); knob(hp.rot, 'r'); knob(hp.scale, 's'); }
+  if (!hp.Ly.locked) {
+    knob(hp.del, 'x'); knob(hp.rot, 'r'); knob(hp.scale, 's');
+    // side handles: drag to stretch width / height
+    const a = Math.atan2(hp.cs[1].y - hp.cs[0].y, hp.cs[1].x - hp.cs[0].x);
+    hp.sides.forEach((p, i) => { x.save(); x.translate(p.x, p.y); x.rotate(a + (i % 2 ? Math.PI / 2 : 0)); x.fillStyle = '#fff'; x.shadowColor = '#0006'; x.shadowBlur = 4; x.beginPath(); rrect(x, -11, -4, 22, 8, 4); x.fill(); x.restore(); });
+  }
   else { x.fillStyle = '#fff'; x.beginPath(); x.arc(hp.del.x, hp.del.y, 11, 0, 7); x.fill(); x.fillStyle = '#111'; x.fillRect(hp.del.x - 4, hp.del.y - 1, 8, 6); x.strokeStyle = '#111'; x.lineWidth = 1.6; x.beginPath(); x.arc(hp.del.x, hp.del.y - 2, 3, Math.PI, 0); x.stroke(); }
 }
 function label(x, s, cx, cy) {
@@ -698,7 +900,8 @@ function drawCrop(x, f) {
 }
 
 // ---------- gestures
-const isPainting = () => (S.mode === 'edit' && (S.tool === 'remove' || (S.tool === 'mask' && selMask()?.type === 'brush'))) || (S.mode === 'creative' && S.tool !== 'crop' && (S.ctool === 'draw' || S.ctool === 'warp'));
+const isLayerErase = () => S.mode === 'creative' && S.ltab === 'eraser' && !!selLayer() && selLayer().type !== 'draw' && !selLayer().locked;
+const isPainting = () => (S.mode === 'edit' && (S.tool === 'remove' || (S.tool === 'mask' && selMask()?.type === 'brush'))) || (S.mode === 'creative' && S.tool !== 'crop' && (S.ctool === 'draw' || S.ctool === 'warp' || S.ctool === 'clone')) || isLayerErase();
 function brushRadiusOut() { const c = S.engine.canvas; return (S.brushSize / 100 * 0.12 * Math.min(c.width, c.height) + 1.5) / c.width; }
 function rmRadiusPx() { const c = S.engine.canvas; return S.rm.size / 100 * 0.1 * Math.min(c.width, c.height) + 2; }
 function toCanvasUV(u, v) { const c = S.tool === 'crop' ? { l: 0, t: 0, r: 1, b: 1 } : S.params.geometry.crop; return [c.l + u * (c.r - c.l), c.t + v * (c.b - c.t)]; }
@@ -706,6 +909,7 @@ function toCanvasUV(u, v) { const c = S.tool === 'crop' ? { l: 0, t: 0, r: 1, b:
 function setupGestures() {
   const pts = new Map();
   let lastPt = { x: 0, y: 0 };
+  let mk = null;
   let mode = 0, down = null, holdT = null, lastTap = 0, lastTapPos = null, pinch = null, tapT = null, multi = false, crop = null, lay = null, dabT = null;
   const slop = 8;
   const local = (e) => { const r = vpEl.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
@@ -718,13 +922,31 @@ function setupGestures() {
       if (S.tool === 'crop') { crop = cropStart(e.clientX, e.clientY); mode = crop ? 7 : 0; return; }
       clearTimeout(holdT);
       if (S.pickColor) return;
+      const L0 = local(e);
+      // before/after divider always wins
+      if (S.split && !S.peek) { const a = fromUV(S.splitPos, 0.5); if (Math.abs(L0.x - a.x) < 30) { mode = 4; return; } }
+      const mh = maskHandles();
+      if (mh) {
+        const near = (p, r = 26) => p && Math.hypot(p.x - L0.x, p.y - L0.y) < r; const m = mh.m;
+        mk = { m, snap: JSON.stringify(m), mh, d0: Math.hypot(L0.x - mh.p.x, L0.y - mh.p.y) };
+        if (m.type === 'radial') {
+          if (near(mh.kr, 22)) { mode = 18; return; } if (near(mh.kt, 22)) { mode = 19; return; } if (near(mh.p, 30)) { mode = 17; return; }
+          const dn = Math.hypot((L0.x - mh.p.x) / Math.max(4, mh.rx), (L0.y - mh.p.y) / Math.max(4, mh.ry));
+          if (Math.abs(dn - 1) * Math.min(mh.rx, mh.ry) < 22) { mode = 20; return; }
+          if (dn < 1) { mode = 17; return; }
+        } else { if (near(mh.krot, 24)) { mode = 22; return; } if (near(mh.p, 30)) { mode = 21; return; } }
+      }
       if (S.mode === 'creative' && !isPainting()) {
-        const L0 = local(e); const hp = handlePts();
+        const hp = handlePts();
         if (hp && !hp.Ly.locked) {
           const near = (p) => Math.hypot(p.x - L0.x, p.y - L0.y) < 22;
           const c = fromCompUV(hp.Ly.x, hp.Ly.y);
-          if (near(hp.del)) { mode = 10; return; }
-          if (near(hp.scale) || near(hp.rot)) { mode = near(hp.scale) ? 11 : 12; lay = { L: hp.Ly, c, d0: Math.hypot(L0.x - c.x, L0.y - c.y), a0: Math.atan2(L0.y - c.y, L0.x - c.x), rot0: hp.Ly.rot || 0, snap: JSON.stringify(hp.Ly) }; return; }
+          // pick the closest handle (corner knobs or side bars)
+          const cand = [['del', hp.del], ['scale', hp.scale], ['rot', hp.rot], ...hp.sides.map((q, i) => ['s' + i, q])].map(([k, q]) => [k, Math.hypot(q.x - L0.x, q.y - L0.y)]).sort((a, b) => a[1] - b[1]);
+          const best = cand[0][1] < 22 ? cand[0][0] : null;
+          if (best === 'del') { mode = 10; return; }
+          if (best && best[0] === 's') { const si = +best[1]; const [lw, lh] = layerSize(hp.Ly, S.comp.W, S.comp.H, S.assets); mode = 16; lay = { L: hp.Ly, side: si, snap: JSON.stringify(hp.Ly), lw, lh, c }; return; }
+          if (best === 'scale' || best === 'rot') { mode = best === 'scale' ? 11 : 12; lay = { L: hp.Ly, c, d0: Math.hypot(L0.x - c.x, L0.y - c.y), a0: Math.atan2(L0.y - c.y, L0.x - c.x), rot0: hp.Ly.rot || 0, snap: JSON.stringify(hp.Ly) }; return; }
         }
         const C = S.comp; const px = down.cuv.u * C.W, py = down.cuv.v * C.H;
         const sl = selLayer(); const slopPx = 12 * C.W / fitRect().dw / S.zoom;
@@ -758,7 +980,7 @@ function setupGestures() {
       const [a, b] = [...pts.values()]; const Ly = selLayer(); if (!Ly) return;
       const d = Math.hypot(a.x - b.x, a.y - b.y), an = Math.atan2(b.y - a.y, b.x - a.x);
       const f = fitRect();
-      Object.assign(Ly, JSON.parse(JSON.stringify(pinch.L)));
+      restoreObj(Ly, JSON.parse(JSON.stringify(pinch.L)));
       scaleLayer(Ly, d / pinch.d); Ly.rot = snapAngle(pinch.L.rot + (an - pinch.a) * 180 / Math.PI);
       Ly.x = pinch.L.x + ((a.x + b.x) / 2 - pinch.cx) / (f.dw * S.zoom); Ly.y = pinch.L.y + ((a.y + b.y) / 2 - pinch.cy) / (f.dh * S.zoom);
       drawLayersPreview(); drawOverlay(); return;
@@ -772,10 +994,35 @@ function setupGestures() {
       S.oy = (pinch.cy - r.top - H2) - (pinch.cy - r.top - H2 - pinch.oy) * k + (cy - pinch.cy);
       S.zoom = nz; clampPan(); layoutStage(); drawOverlay(); return;
     }
+    if (mode === 16) {
+      const L0 = local(e); const Ly = lay.L; restoreObj(Ly, JSON.parse(lay.snap));
+      const a = (Ly.rot || 0) * Math.PI / 180, co = Math.cos(a), si = Math.sin(a);
+      const ax = [[si, -co], [co, si], [-si, co], [-co, -si]][lay.side];
+      const f = fitRect(); const k = f.dw * S.zoom / S.comp.W; const horiz = lay.side === 1 || lay.side === 3;
+      const half0 = (horiz ? lay.lw : lay.lh) / 2 * k;
+      const d = (L0.x - lay.c.x) * ax[0] + (L0.y - lay.c.y) * ax[1];
+      const Ls = Math.max(10, d + half0);
+      resizeLayerAxis(Ly, horiz, (Ls / k) / (horiz ? lay.lw : lay.lh));
+      const [nw, nh] = layerSize(Ly, S.comp.W, S.comp.H, S.assets); const sh = ((horiz ? nw : nh) * k / 2 - half0);
+      Ly.x += ax[0] * sh / (f.dw * S.zoom); Ly.y += ax[1] * sh / (f.dh * S.zoom);
+      drawLayersPreview(); drawOverlay(); return;
+    }
+    if (mode >= 17 && mode <= 22) {
+      const L0 = local(e); const m = mk.m; Object.assign(m, JSON.parse(mk.snap)); const mh = mk.mh;
+      const q = toUV(e.clientX, e.clientY); const [cu, cv] = toCanvasUV(q.u, q.v);
+      const q0 = toUV(down.x, down.y); const [su, sv] = toCanvasUV(q0.u, q0.v);
+      if (mode === 17) { m.cx = Math.max(-0.2, Math.min(1.2, m.cx + cu - su)); m.cy = Math.max(-0.2, Math.min(1.2, m.cy + cv - sv)); }
+      else if (mode === 18) m.rx = Math.max(0.02, m.rx * Math.max(4, Math.abs(L0.x - mh.p.x)) / Math.max(4, mh.rx));
+      else if (mode === 19) m.ry = Math.max(0.02, m.ry * Math.max(4, Math.abs(L0.y - mh.p.y)) / Math.max(4, mh.ry));
+      else if (mode === 20) { const k = Math.hypot(L0.x - mh.p.x, L0.y - mh.p.y) / Math.max(4, mk.d0); m.rx = Math.max(0.02, m.rx * k); m.ry = Math.max(0.02, m.ry * k); }
+      else if (mode === 21) { const a = m.angle * Math.PI / 180; m.position = Math.max(-0.5, Math.min(1.5, (cu - 0.5) * Math.cos(a) + (cv - 0.5) * Math.sin(a) + 0.5)); }
+      else if (mode === 22) { const la = Math.atan2(cv - mh.gv, cu - mh.gu); const a = la - Math.PI / 2; m.angle = ((a * 180 / Math.PI) % 360 + 360) % 360; m.position = (mh.gu - 0.5) * Math.cos(a) + (mh.gv - 0.5) * Math.sin(a) + 0.5; }
+      requestRender(); drawOverlay(); return;
+    }
     if (mode === 11 || mode === 12) {
       const L0 = local(e); const Ly = lay.L; const c = lay.c;
       const d = Math.hypot(L0.x - c.x, L0.y - c.y), an = Math.atan2(L0.y - c.y, L0.x - c.x);
-      Object.assign(Ly, JSON.parse(lay.snap));
+      restoreObj(Ly, JSON.parse(lay.snap));
       if (mode === 11) scaleLayer(Ly, d / Math.max(4, lay.d0));
       Ly.rot = snapAngle(lay.rot0 + (an - lay.a0) * 180 / Math.PI);
       drawLayersPreview(); drawOverlay(); return;
@@ -812,7 +1059,9 @@ function setupGestures() {
     if (wasMode === 5) { S.hold = false; drawBefore(); return; }
     if (wasMode === 1) { endPaint(true); drawOverlay(); return; }
     if (wasMode === 10) { deleteLayer(S.sel); return; }
-    if (wasMode === 11 || wasMode === 12 || wasMode === 14 || wasMode === 15) { commit(); refreshPanel(); drawOverlay(); return; }
+    if (wasMode === 11 || wasMode === 12 || wasMode === 14 || wasMode === 15 || wasMode === 16) { commit(); refreshPanel(); drawOverlay(); return; }
+    if (wasMode >= 17 && wasMode <= 22) { commit(); refreshPanel(); drawOverlay(); return; }
+    if (wasMode === 4) { drawOverlay(); return; }
     if (wasMode === 13) {
       if (lay.moving) { commit(); drawOverlay(); return; }
       // tap on a layer: double-tap text → edit
@@ -839,9 +1088,18 @@ function setupGestures() {
   };
   vpEl.addEventListener('pointerup', up); vpEl.addEventListener('pointercancel', up);
   vpEl.addEventListener('contextmenu', (e) => e.preventDefault());
+  // mouse wheel / trackpad: zoom around the cursor
+  vpEl.addEventListener('wheel', (e) => {
+    if (S.tool === 'crop') return; e.preventDefault(); const r = vpEl.getBoundingClientRect();
+    const nz = Math.max(1, Math.min(10, S.zoom * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0022)))); const k = nz / S.zoom;
+    const px = e.clientX - r.left - r.width / 2, py = e.clientY - r.top - r.height / 2;
+    S.ox = px - (px - S.ox) * k; S.oy = py - (py - S.oy) * k; S.zoom = nz; clampPan(); layoutStage(); drawOverlay();
+  }, { passive: false });
   // swirl / squeeze / inflate keep working while the finger rests
   vpEl.addEventListener('pointerdown', () => { clearInterval(dabT); if (S.mode === 'creative' && S.ctool === 'warp' && S.wcfg.mode !== 'warp') dabT = setInterval(() => { if (mode === 1) { const op = S.params.warp.at(-1); if (op && op.pts.length < 4000) { op.pts.push(op.pts.at(-2), op.pts.at(-1)); requestRender(); } } }, 70); });
 }
+/** Puts an object back to a snapshot (also removes keys added since). */
+function restoreObj(o, snap) { for (const k of Object.keys(o)) if (!(k in snap)) delete o[k]; Object.assign(o, snap); }
 const snapAngle = (a) => { a = ((a % 360) + 540) % 360 - 180; for (const s of [-180, -90, 0, 90, 180]) if (Math.abs(a - s) < 4) return s; return a; };
 function animateZoom(z, ox, oy) {
   const z0 = S.zoom, x0 = S.ox, y0 = S.oy, t0 = performance.now();
@@ -850,11 +1108,29 @@ function animateZoom(z, ox, oy) {
 }
 
 // painting (mask brush, remove brush, drawing layer, warp)
+function toLayerLocal(Ly, cuv) {
+  const C = S.comp; const [lw, lh] = layerSize(Ly, C.W, C.H, S.assets); const a = -(Ly.rot || 0) * Math.PI / 180;
+  const dx = cuv.u * C.W - Ly.x * C.W, dy = cuv.v * C.H - Ly.y * C.H;
+  let lx = dx * Math.cos(a) - dy * Math.sin(a), ly = dx * Math.sin(a) + dy * Math.cos(a);
+  if (Ly.flipX) lx = -lx; if (Ly.flipY) ly = -ly;
+  return { x: lx / lw, y: ly / lh, lw, lh };
+}
 function startPaint(pt) {
   const uv = pt.uv;
+  if (isLayerErase()) {
+    const Ly = selLayer(); const q = toLayerLocal(Ly, pt.cuv); Ly.mask = Ly.mask || [];
+    Ly.mask.push({ pts: [q.x, q.y], size: S.lm.size / 100 * 0.2 * Math.min(S.comp.W, S.comp.H) / Math.max(q.lw, q.lh), erase: S.lm.erase, hard: S.lm.hard });
+    drawLayersPreview(); return;
+  }
+  if (S.mode === 'creative' && S.ctool === 'clone') {
+    const [gu, gv] = toCanvasUV(uv.u, uv.v); S.cloneLive = false;
+    if (S.cc.setting || !S.cc.src) { S.cc.src = [gu, gv]; S.cc.setting = false; S.cloneSkip = true; toast(t('Source set — now paint where you want to copy it', 'تم تحديد المصدر — ارسم الآن حيث تريد النسخ')); refreshPanel(); drawOverlay(); return; }
+    S.params.clone.push({ dx: S.cc.src[0] - gu, dy: S.cc.src[1] - gv, pts: [gu, gv], r: S.cc.size / 100 * 0.15, hard: S.cc.hard }); S.cloneLive = true;
+    requestRender(); return;
+  }
   if (S.mode === 'creative' && S.ctool === 'draw') {
     let Ly = selLayer(); if (!Ly || Ly.type !== 'draw') { Ly = S.params.layers.findLast?.((l) => l.type === 'draw' && !l.hidden) || null; if (!Ly) { Ly = newDraw(); S.params.layers.push(Ly); } S.sel = Ly.id; }
-    const d = S.dcfg; Ly.strokes.push({ pts: [pt.cuv.u, pt.cuv.v], color: d.color, size: d.size / 100 * 0.1, opacity: d.opacity, hard: d.hard, erase: d.erase });
+    const d = S.dcfg; Ly.strokes.push({ pts: [pt.cuv.u, pt.cuv.v], color: d.color, size: d.size / 100 * 0.1, opacity: d.opacity, hard: d.hard, erase: d.erase, brush: d.erase ? 'pen' : d.brush });
     drawLayersPreview(); return;
   }
   if (S.mode === 'creative' && S.ctool === 'warp') {
@@ -873,6 +1149,16 @@ function startPaint(pt) {
 }
 function movePaint(pt) {
   const uv = pt.uv;
+  if (isLayerErase()) {
+    const Ly = selLayer(); const s = Ly.mask?.at(-1); if (!s) return; const q = toLayerLocal(Ly, pt.cuv); const n = s.pts.length;
+    if (Math.hypot((q.x - s.pts[n - 2]) * q.lw, (q.y - s.pts[n - 1]) * q.lh) < 1.5) return;
+    s.pts.push(q.x, q.y); drawLayersPreview(); return;
+  }
+  if (S.mode === 'creative' && S.ctool === 'clone') {
+    if (S.cloneSkip || !S.cloneLive) return; const op = S.params.clone.at(-1); if (!op) return; const [gu, gv] = toCanvasUV(uv.u, uv.v); const n = op.pts.length;
+    if (Math.hypot(gu - op.pts[n - 2], gv - op.pts[n - 1]) < op.r * 0.12) return;
+    op.pts.push(gu, gv); requestRender(); drawOverlay(); return;
+  }
   if (S.mode === 'creative' && S.ctool === 'draw') {
     const s = selLayer()?.strokes?.at(-1); if (!s) return; const n = s.pts.length;
     if (Math.hypot((pt.cuv.u - s.pts[n - 2]) * S.comp.W, (pt.cuv.v - s.pts[n - 1]) * S.comp.H) < 1.5) return;
@@ -895,6 +1181,7 @@ function movePaint(pt) {
 }
 function endPaint(keep) {
   if (S.tool === 'remove' && S.mode === 'edit') { drawOverlay(); refreshPanel(); return; }
+  S.cloneLive = false; if (S.cloneSkip) { S.cloneSkip = false; return; }
   commit(); refreshPanel();
 }
 let rpT = null; function refreshPanelSoon() { clearTimeout(rpT); rpT = setTimeout(refreshPanel, 60); }
@@ -1039,12 +1326,16 @@ const sec = (s) => h('div', { class: 'sec' }, s);
 const card = (icn, title, sub, onclick) => h('button', { class: 'card', onclick }, ic(icn), h('b', {}, title), h('small', {}, sub));
 const GRAD = { temp: ['#3d7bff', '#ffffff', '#ffc23d'], tint: ['#2fd14c', '#ffffff', '#e44bd6'], sat: ['#888', '#ff4b4b'], hue: ['#f00', '#ff0', '#0f0', '#0ff', '#00f', '#f0f', '#f00'] };
 
+const panelSig = () => [S.mode, S.tool, S.tab, S.ctool, S.sel, S.ltab, S.ctab, S.dtab, S.fontCat, S.stCat].join('|');
 function refreshPanel() {
   if (!panelEl) return;
-  const scroll = panelEl.scrollTop;
+  const scroll = panelEl.scrollTop; const HS = '.chips, .fonts, .stickers, .hrow, .brushes';
+  const hs = [...panelEl.querySelectorAll(HS)].map((e) => e.scrollLeft); const sig = panelSig();
   const kids = (S.mode === 'creative' ? creativePanel() : PANELS[S.tool === 'edit' ? S.tab : S.tool]?.()) || [];
   panelEl.replaceChildren(...[kids].flat(Infinity).filter((k) => k != null && k !== false));
-  panelEl.scrollTop = scroll;
+  // keep the vertical + horizontal scroll positions while the same panel is rebuilt (e.g. picking a font)
+  if (sig === S.panelSig) { panelEl.scrollTop = scroll; [...panelEl.querySelectorAll(HS)].forEach((e, i) => { if (hs[i]) e.scrollLeft = hs[i]; }); }
+  S.panelSig = sig;
 }
 
 // ------------------------------------------------------------------ creative panels
@@ -1101,23 +1392,45 @@ function colorPicker(init, onChange) {
   draw();
 }
 
-/** Full-screen text editor (new text when Ly is null). */
+/** Full-screen text editor (new text when Ly is null). Select part of the text and tap a colour to colour only that part. */
 function editText(Ly) {
   const ta = h('textarea', { class: 'tedit', dir: 'auto', placeholder: t('Type your text…', 'اكتب نصك…') }); ta.value = Ly ? Ly.text : '';
   if (Ly) { ta.style.fontFamily = fontFamily(Ly.font); ta.style.color = Ly.color; }
-  let color = Ly ? Ly.color : '#ffffff';
-  const sws = h('div', { class: 'colors', style: { justifyContent: 'center' } }, ...SWATCHES.slice(0, 12).map((c) => h('button', { class: 'sw-c', style: { background: c }, onclick: () => { color = c; ta.style.color = c; } })));
+  let color = Ly ? Ly.color : '#ffffff'; let spans = Ly?.spans ? clone(Ly.spans) : []; let prev = ta.value;
+  const pv = h('div', { class: 'tprev', dir: 'auto' });
+  const paint = () => {
+    pv.replaceChildren(); const v = ta.value; if (!spans.length) { pv.style.display = 'none'; return; } pv.style.display = '';
+    pv.style.fontFamily = ta.style.fontFamily; let i = 0;
+    const cuts = [...new Set([0, v.length, ...spans.flatMap((s) => [s.s, s.e])])].filter((q) => q >= 0 && q <= v.length).sort((p, q) => p - q);
+    for (let k = 0; k < cuts.length - 1; k++) { const a = cuts[k], b = cuts[k + 1]; const sp = [...spans].reverse().find((s) => s.s <= a && s.e >= b); pv.append(h('span', { style: { color: sp ? sp.color : color } }, v.slice(a, b))); i = b; }
+  };
+  // keep coloured ranges attached to their characters while typing
+  ta.addEventListener('input', () => {
+    const v = ta.value; let pre = 0; while (pre < prev.length && pre < v.length && prev[pre] === v[pre]) pre++;
+    let suf = 0; while (suf < prev.length - pre && suf < v.length - pre && prev[prev.length - 1 - suf] === v[v.length - 1 - suf]) suf++;
+    const delEnd = prev.length - suf, d = v.length - prev.length;
+    spans = spans.map((s) => ({ ...s, s: s.s >= delEnd ? s.s + d : Math.min(s.s, pre), e: s.e >= delEnd ? s.e + d : Math.min(s.e, pre + Math.max(0, v.length - suf - pre)) })).filter((s) => s.e > s.s);
+    prev = v; paint();
+  });
+  const setColor = (c) => {
+    const a = ta.selectionStart, b = ta.selectionEnd;
+    if (b > a) { spans = spans.filter((s) => !(s.s >= a && s.e <= b)); spans.push({ s: a, e: b, color: c }); toast(t('Colour applied to the selection', 'تم تلوين الجزء المحدد')); }
+    else { color = c; ta.style.color = c; spans = []; }
+    paint(); ta.focus(); ta.setSelectionRange(a, b);
+  };
+  const sws = h('div', { class: 'colors', style: { justifyContent: 'center' } },
+    h('button', { class: 'sw-c wheel', onmousedown: (e) => e.preventDefault(), onclick: () => { const a = ta.selectionStart, b = ta.selectionEnd; colorPicker(color, (c, e) => { if (e) { ta.focus(); ta.setSelectionRange(a, b); setColor(c); } }); } }),
+    ...SWATCHES.slice(0, 16).map((c) => h('button', { class: 'sw-c', style: { background: c }, onpointerdown: (e) => e.preventDefault(), onclick: () => setColor(c) })));
   const done = () => {
     const v = ta.value.trim() ? ta.value : ''; ov.remove();
-    if (!Ly) { if (!v) return; const L = newText(v); L.color = color; L.font = /[؀-ۿ]/.test(v) ? 'cairo' : 'montserrat'; loadFont(L.font).then(() => updLayer()); addLayer(L); S.ltab = 'font'; renderTabs(); refreshPanel(); }
-    else { if (!v) { deleteLayer(Ly.id); return; } Ly.text = v; Ly.color = color; updLayer(true); }
+    if (!Ly) { if (!v) return; const L = newText(v); L.color = color; L.spans = spans.length ? spans : null; L.font = /[؀-ۿ]/.test(v) ? 'cairo' : 'montserrat'; loadFont(L.font).then(() => updLayer()); addLayer(L); S.ltab = 'font'; renderTabs(); refreshPanel(); }
+    else { if (!v) { deleteLayer(Ly.id); return; } Ly.text = v; Ly.color = color; Ly.spans = spans.length ? spans : null; updLayer(true); refreshPanel(); }
   };
   const ov = h('div', { class: 'tover' },
     h('div', { class: 'tbar' }, h('button', { class: 'ib', onclick: () => ov.remove() }, ic('close')), h('div', { class: 'sp' }), h('button', { class: 'ib', onclick: done }, ic('check'))),
-    ta, sws);
-  document.body.append(ov); setTimeout(() => ta.focus(), 50);
+    ta, pv, h('div', { class: 'thint' }, t('Tip: select a word or a letter, then tap a colour to colour only that part.', 'نصيحة: حدّد كلمة أو حرفاً ثم اختر لوناً لتلوين هذا الجزء فقط.')), sws);
+  document.body.append(ov); paint(); setTimeout(() => ta.focus(), 50);
 }
-
 function fontPanel(Ly) {
   const cat = S.fontCat || 'all'; const mine = Settings.get('myFonts') || [];
   const chips = h('div', { class: 'chips' },
@@ -1168,8 +1481,14 @@ function arrangePanel(Ly) {
 }
 function blendPanel(Ly) { return [h('div', { class: 'chips wrap' }, ...BLENDS.map(([id, en, ar]) => chip(t(en, ar), (Ly.blend || 'source-over') === id, () => { Ly.blend = id; updLayer(true); refreshPanel(); })))]; }
 function sizePanel(Ly) {
-  if (Ly.type === 'text') return [lsl(t('Font size', 'حجم الخط'), Ly, 'fs', 0.01, 0.6, { dec: 3, zero: 0.09, fmtv: (v) => Math.round(v * 1000) / 10 + '' })];
-  if (Ly.type === 'image') return [lsl(t('Size', 'الحجم'), Ly, 'w', 0.05, 2, { dec: 3, zero: 0.5, fmtv: (v) => Math.round(v * 100) + '%' }), lsl(t('Corner radius', 'تدوير الزوايا'), Ly, 'radius', 0, 100)];
+  const pct = (v) => Math.round(v * 100) + '%';
+  const reset = chip(t('Reset stretch', 'إلغاء المط'), false, () => { delete Ly.sx; delete Ly.sy; updLayer(true); refreshPanel(); }, 'reset');
+  if (Ly.type === 'text') return [lsl(t('Font size', 'حجم الخط'), Ly, 'fs', 0.01, 0.6, { dec: 3, zero: 0.09, fmtv: (v) => Math.round(v * 1000) / 10 + '' }),
+    slider(t('Width', 'العرض'), '', 10, 400, { zero: 100, get: () => (Ly.sx || 1) * 100, set: (v, e) => { Ly.sx = v / 100; updLayer(e); }, fmtv: (v) => Math.round(v) + '%' }),
+    slider(t('Height', 'الارتفاع'), '', 10, 400, { zero: 100, get: () => (Ly.sy || 1) * 100, set: (v, e) => { Ly.sy = v / 100; updLayer(e); }, fmtv: (v) => Math.round(v) + '%' }), h('div', { class: 'chips' }, reset)];
+  if (Ly.type === 'image') return [lsl(t('Width', 'العرض'), Ly, 'w', 0.03, 2, { dec: 3, zero: 0.5, fmtv: pct }),
+    slider(t('Height', 'الارتفاع'), '', 5, 500, { zero: 100, get: () => (Ly.sy || 1) * 100, set: (v, e) => { Ly.sy = v / 100; updLayer(e); }, fmtv: (v) => Math.round(v) + '%' }),
+    lsl(t('Corner radius', 'تدوير الزوايا'), Ly, 'radius', 0, 100), h('div', { class: 'chips' }, reset)];
   return [lsl(t('Width', 'العرض'), Ly, 'w', 0.02, 2, { dec: 3, zero: 0.4, fmtv: (v) => Math.round(v * 100) + '%' }), lsl(t('Height', 'الارتفاع'), Ly, 'h', 0.02, 2, { dec: 3, zero: 0.4, fmtv: (v) => Math.round(v * 100) + '%' })];
 }
 function gradRow(o) {
@@ -1178,10 +1497,31 @@ function gradRow(o) {
       : colorRow(() => o.color, (c, e) => { o.color = c; updLayer(e); })];
 }
 
+/** Per-layer eraser / restore brush (works on photos, text, stickers and shapes). */
+function layerEraserPanel(Ly) {
+  const m = S.lm;
+  return [h('div', { class: 'chips' },
+      chip(t('Erase', 'ممحاة'), m.erase, () => { m.erase = true; refreshPanel(); }, 'eraser'),
+      chip(t('Restore', 'استعادة'), !m.erase, () => { m.erase = false; refreshPanel(); }, 'brush'),
+      chip(t('Undo', 'تراجع'), false, () => { if (Ly.mask?.length) { Ly.mask = Ly.mask.slice(0, -1); updLayer(true); } }, 'undo'),
+      chip(t('Clear', 'مسح'), false, () => { Ly.mask = []; updLayer(true); }, 'clear')),
+    slider(t('Brush size', 'حجم الفرشاة'), '', 1, 100, { zero: 18, get: () => m.size, set: (v) => { m.size = v; drawOverlay(); } }),
+    slider(t('Hardness', 'الصلابة'), '', 0, 100, { zero: 75, get: () => m.hard, set: (v) => { m.hard = v; } }),
+    h('div', { class: 'note' }, t('Paint on the element to erase parts of it — Restore brings them back. Pinch with two fingers to zoom.', 'ارسم على العنصر لمسح أجزاء منه — «استعادة» يعيدها. قرّب بإصبعين للتكبير.'))];
+}
+function layerAdjustPanel(Ly) {
+  const a = Ly.adj || (Ly.adj = { bright: 0, contrast: 0, sat: 0, hue: 0, temp: 0 });
+  return [lsl(t('Brightness', 'السطوع'), a, 'bright', -100, 100), lsl(t('Contrast', 'التباين'), a, 'contrast', -100, 100), lsl(t('Saturation', 'التشبع'), a, 'sat', -100, 100),
+    lsl(t('Warmth', 'الدفء'), a, 'temp', -100, 100), lsl(t('Hue', 'تدرج اللون'), a, 'hue', -180, 180, { fmtv: (v) => Math.round(v) + '°' }),
+    h('div', { class: 'chips' }, chip(t('Reset', 'إعادة'), false, () => { Ly.adj = null; updLayer(true); refreshPanel(); }, 'reset'))];
+}
 function creativePanel() {
   const Ly = selLayer();
   if (Ly && Ly.type !== 'draw') {
     const tab = S.ltab;
+    if (tab === 'eraser') return layerEraserPanel(Ly);
+    if (tab === 'adjust') return layerAdjustPanel(Ly);
+    if (tab === 'crop' && Ly.type === 'image') return [h('div', { class: 'chips' }, chip(t('No shape', 'بدون شكل'), !Ly.clipShape, () => { Ly.clipShape = null; updLayer(true); refreshPanel(); }, 'close')), shapeGrid((sh) => { Ly.clipShape = sh === 'line' || sh === 'arrow' ? Ly.clipShape : sh; updLayer(true); refreshPanel(); }, Ly.clipShape)];
     if (tab === 'arrange') return arrangePanel(Ly);
     if (tab === 'blend') return blendPanel(Ly);
     if (tab === 'shadow') return shadowPanel(Ly);
@@ -1212,19 +1552,42 @@ function creativePanel() {
     }
   }
   switch (S.ctool) {
-    case 'sticker': {
+    case 'sticker': return stickerPanel();
+    case 'emojis': {
       const cat = S.stCat || 'smileys';
       return [h('div', { class: 'chips' }, ...Object.keys(STICKERS).map((k) => chip({ smileys: '😀', love: '❤️', nature: '🌸', fun: '🎉', hands: '👍', symbols: '✔️' }[k], cat === k, () => { S.stCat = k; refreshPanel(); }))),
         h('div', { class: 'stickers' }, ...STICKERS[cat].map((e) => h('button', { onclick: () => { const L = newText(e); Object.assign(L, { font: 'emoji', fs: 0.2 }); addLayer(L); S.ltab = 'size'; renderTabs(); refreshPanel(); } }, e)))];
     }
     case 'shapes': return [shapeGrid((sh) => { const L = newShape(sh); if (sh === 'line') L.h = 0.06; if (sh === 'arrow') L.h = 0.25; addLayer(L); S.ltab = 'color'; renderTabs(); refreshPanel(); })];
+    case 'clone': {
+      const c = S.cc;
+      return [h('div', { class: 'chips' },
+          chip(t('Set source', 'تحديد المصدر'), c.setting, () => { c.setting = true; toast(t('Tap the photo where to copy from', 'انقر على المكان الذي تريد النسخ منه')); renderTabs(); refreshPanel(); }, 'pick'),
+          chip(t('Undo stroke', 'تراجع خط'), false, () => { S.params.clone.pop(); requestRender(); commit(); }, 'undo'),
+          chip(t('Clear', 'مسح'), false, () => { S.params.clone = []; requestRender(); commit(); }, 'clear')),
+        slider(t('Brush size', 'حجم الفرشاة'), '', 2, 100, { zero: 22, get: () => c.size, set: (v) => { c.size = v; drawOverlay(); } }),
+        slider(t('Hardness', 'الصلابة'), '', 0, 100, { zero: 60, get: () => c.hard, set: (v) => { c.hard = v; } }),
+        h('div', { class: 'note' }, c.src ? t('Paint to copy pixels from the blue target. Tap “Set source” to pick another place.', 'ارسم لنسخ البكسلات من الهدف الأزرق. اضغط «تحديد المصدر» لاختيار مكان آخر.') : t('Tap the photo to choose what to copy from.', 'انقر على الصورة لاختيار مصدر النسخ.'))];
+    }
     case 'draw': {
       const d = S.dcfg; const tab = S.dtab || (d.erase ? 'eraser' : 'brush'); const Ld = selLayer()?.type === 'draw' ? selLayer() : null;
+      if (tab === 'brush') return [h('div', { class: 'brushes' }, ...BRUSHES.map(([id, en, ar]) => {
+          const c = h('canvas', { width: 132, height: 56 }); const x = c.getContext('2d');
+          const pts = []; for (let i = 0; i <= 20; i++) pts.push(0.08 + i / 20 * 0.84, 0.5 + Math.sin(i / 20 * Math.PI * 2) * 0.22);
+          if (id === 'mosaic') { for (let i = 0; i < 12; i++) for (let j = 0; j < 5; j++) { x.fillStyle = `hsl(${(i * 30 + j * 20) % 360},55%,${45 + (i + j) % 3 * 10}%)`; x.fillRect(i * 11, j * 11, 11, 11); } x.globalCompositeOperation = 'destination-in'; strokeBrushPreview(x, { pts, size: 0.16, color: '#fff', brush: 'pen', hard: 100 }); }
+          else strokeBrushPreview(x, { pts, size: id === 'spray' ? 0.07 : 0.1, color: d.color === '#000000' ? '#ffffff' : d.color, brush: id, hard: 90 });
+          return h('button', { class: 'bitem' + (d.brush === id && !d.erase ? ' on' : ''), onclick: () => { d.brush = id; d.erase = false; if (id === 'highlighter' && d.opacity > 80) d.opacity = 100; refreshPanel(); } }, c, h('small', {}, t(en, ar)));
+        })), lsl(t('Size', 'الحجم'), d, 'size', 1, 100, { zero: 12, after: () => drawOverlay() })];
+      if (tab === 'dlayers') return [h('div', { class: 'chips' }, chip(t('New drawing layer', 'طبقة رسم جديدة'), false, () => { const L = newDraw(); S.params.layers.push(L); S.sel = L.id; commit(); refreshPanel(); renderLayersPanel(); }, 'plus'),
+          Ld ? chip(t('Delete layer', 'حذف الطبقة'), false, () => { S.params.layers = S.params.layers.filter((l) => l !== Ld); S.sel = null; commit(); drawLayersPreview(); refreshPanel(); renderLayersPanel(); }, 'trash') : null),
+        Ld ? lsl(t('Layer opacity', 'شفافية الطبقة'), Ld, 'opacity', 0, 100, { zero: 100 }) : h('div', { class: 'note' }, t('Select a drawing layer on the right.', 'اختر طبقة رسم من اليمين.')),
+        Ld ? blendPanel(Ld) : null];
       const acts = h('div', { class: 'chips' },
         chip(t('Undo stroke', 'تراجع خط'), false, () => { if (Ld?.strokes.length) { Ld.strokes.pop(); updLayer(true); } }, 'undo'),
         chip(t('Clear', 'مسح'), false, () => { if (Ld) { Ld.strokes = []; updLayer(true); } }, 'clear'),
         chip(t('New layer', 'طبقة جديدة'), false, () => { const L = newDraw(); S.params.layers.push(L); S.sel = L.id; commit(); refreshPanel(); renderLayersPanel(); }, 'plus'));
       if (tab === 'color') return [colorRow(() => d.color, (c) => { d.color = c; d.erase = false; }), acts];
+      if (tab === 'eraser') return [lsl(t('Eraser size', 'حجم الممحاة'), d, 'size', 1, 100, { zero: 12, after: () => drawOverlay() }), lsl(t('Hardness', 'الصلابة'), d, 'hard', 0, 100, { zero: 85, after: () => {} }), acts];
       return [lsl(t('Size', 'الحجم'), d, 'size', 1, 100, { zero: 12, after: () => drawOverlay() }), lsl(t('Opacity', 'الشفافية'), d, 'opacity', 1, 100, { zero: 100, after: () => {} }), lsl(t('Hardness', 'الصلابة'), d, 'hard', 0, 100, { zero: 85, after: () => {} }), acts];
     }
     case 'canvas': {
@@ -1241,22 +1604,142 @@ function creativePanel() {
         h('div', { class: 'chips' }, chip(t('Undo stroke', 'تراجع خط'), false, () => { S.params.warp.pop(); requestRender(); commit(); }, 'undo'), chip(t('Reset', 'إعادة'), false, () => { S.params.warp = []; requestRender(); commit(); }, 'reset'))];
     }
     case 'tools': return [h('div', { class: 'tgrid' },
-      card('crop', t('Crop', 'قص'), t('Ratio & rotate', 'النسبة والتدوير'), () => { setMode('edit'); selectTool('crop'); }),
-      card('heal', t('Remove', 'إزالة'), t('Erase objects', 'حذف العناصر'), () => { setMode('edit'); selectTool('remove'); }),
-      card('cut', t('Remove BG', 'إزالة الخلفية'), t('Transparent PNG', 'PNG شفاف'), () => removeBackground()),
-      card('chart', t('Curves', 'المنحنيات'), t('Tone curve', 'منحنى الدرجات'), () => { setMode('edit'); S.tab = 'light'; S.curveOpen = true; selectTool('edit'); }),
-      card('tune', t('Adjust', 'ضبط'), t('Light & color', 'الإضاءة واللون'), () => { setMode('edit'); selectTool('edit'); }),
-      card('auto', t('Enhance', 'تحسين'), t('One tap', 'بنقرة'), () => runAuto()),
-      card('blur', t('Tilt shift', 'تمويه انتقائي'), t('Lens blur', 'تمويه العدسة'), () => { setMode('edit'); S.tab = 'blur'; selectTool('edit'); }),
-      card('flip', t('Flip / Rotate', 'قلب / تدوير'), t('Geometry', 'الهندسة'), () => { setMode('edit'); selectTool('crop'); }),
-      card('mask', t('Selection', 'تحديد'), t('Masks', 'الأقنعة'), () => { setMode('edit'); selectTool('mask'); }),
+      card('bgfill', t('Background', 'الخلفية'), t('White · transparent · color', 'أبيض · شفاف · لون'), () => backgroundMaker()),
+      card('clone', t('Clone', 'استنساخ'), t('Copy pixels', 'نسخ البكسلات'), () => selectCTool('clone')),
+      card('mosaic', t('Mosaic pen', 'قلم موزاييك'), t('Pixelate areas', 'تشويش المناطق'), () => { S.dcfg.brush = 'mosaic'; S.dcfg.erase = false; S.dcfg.size = Math.max(S.dcfg.size, 20); selectCTool('draw'); }),
+      card('highlight', t('Highlighter', 'هايلايتر'), t('Marker pen', 'قلم تمييز'), () => { S.dcfg.brush = 'highlighter'; S.dcfg.erase = false; if (S.dcfg.color === '#ffffff') S.dcfg.color = '#ffea00'; selectCTool('draw'); }),
+      card('neon', t('Neon', 'نيون'), t('Glow pen', 'قلم مضيء'), () => { S.dcfg.brush = 'neon'; S.dcfg.erase = false; if (S.dcfg.color === '#ffffff') S.dcfg.color = '#00e5ff'; selectCTool('draw'); }),
       card('warp', t('Warp', 'تشويه'), t('Reshape', 'إعادة تشكيل'), () => selectCTool('warp')),
       card('canvas', t('Resize canvas', 'تغيير الإطار'), t('Ratio & background', 'النسبة والخلفية'), () => selectCTool('canvas')),
-      card('hq', t('AI enhance', 'تحسين بالذكاء'), t('Upscale', 'تكبير'), () => { setMode('edit'); selectTool('ai'); }),
-      card('expand', t('AI expand', 'توسيع بالذكاء'), t('Outpaint', 'توسيع الصورة'), () => { setMode('edit'); selectTool('ai'); }))];
+      card('sticker', t('Emoji', 'إيموجي'), t('Text emoji', 'إيموجي نصي'), () => selectCTool('emojis')),
+      card('upload', t('Import preset', 'استيراد إعداد'), t('DNG / XMP', 'DNG / XMP'), () => importPreset()))];
   }
   return [h('div', { class: 'note' }, t('Add text, photos, stickers, shapes or drawings. Tap a layer to select it; drag to move, pinch to resize and rotate.', 'أضف نصاً أو صوراً أو ملصقات أو أشكالاً أو رسماً. انقر على الطبقة لتحديدها، واسحب للتحريك، وقرّب بإصبعين للتكبير والتدوير.'))];
 }
+const strokeBrushPreview = (x, st) => strokeBrush(x, st, x.canvas.width, x.canvas.height);
+
+// ---------- online stickers (Microsoft Fluent Emoji 3D, MIT licence — transparent PNGs)
+const STICKER_BASE = 'https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/';
+const stickerUrl = (path) => STICKER_BASE + path.split('/').map(encodeURIComponent).join('/');
+const ST_GROUPS = [['popular', '🔥', 'Popular', 'الأكثر استخداماً'], ['recent', '🕘', 'Recent', 'الأخيرة'], ['smileys', '😀', 'Smileys', 'وجوه'], ['people', '🧑', 'People', 'أشخاص'], ['nature', '🌸', 'Nature', 'طبيعة'], ['food', '🍔', 'Food', 'طعام'], ['activities', '⚽', 'Activities', 'أنشطة'], ['travel', '✈️', 'Travel', 'سفر'], ['objects', '💡', 'Objects', 'أشياء'], ['symbols', '❤️', 'Symbols', 'رموز'], ['flags', '🏁', 'Flags', 'أعلام'], ['emoji', '🙂', 'Emoji text', 'إيموجي نصي']];
+const ST_POPULAR = ['Red heart', 'Fire', 'Sparkles', 'Crown', 'Star-struck', 'Smiling face with heart-eyes', 'Face with tears of joy', 'Smiling face with sunglasses', 'Party popper', 'Hundred points', 'Glowing star', 'Butterfly', 'Rose', 'Cherry blossom', 'Rainbow', 'Crescent moon', 'Gem stone', 'Trophy', 'Balloon', 'Wrapped gift', 'Birthday cake', 'Camera with flash', 'Thumbs up', 'Folded hands', 'Clapping hands', 'Victory hand', 'Heart hands', 'Flexed biceps', 'Kiss mark', 'Two hearts', 'Sparkling heart', 'Collision', 'High voltage', 'Musical notes', 'Rocket', 'Sun', 'Cloud', 'Snowflake', 'Four leaf clover', 'Sunflower', 'Hot beverage', 'Pizza', 'Doughnut', 'Ghost', 'Alien', 'Robot', 'Unicorn', 'Panda', 'Cat face', 'Dog face', 'Kaaba', 'Mosque', 'Star and crescent', 'Lantern', 'Money bag', 'Light bulb', 'Pushpin', 'Speech balloon', 'Check mark button', 'Cross mark'];
+const AR_KEYS = { 'قلب': 'heart', 'حب': 'heart love', 'نار': 'fire', 'تاج': 'crown', 'نجمة': 'star', 'نجوم': 'star', 'ورد': 'rose flower', 'وردة': 'rose flower', 'زهرة': 'flower blossom', 'ضحك': 'joy laugh', 'ضحكة': 'joy laugh', 'وجه': 'face', 'ابتسامة': 'smile smiling', 'حزين': 'sad cry', 'بكاء': 'cry', 'غضب': 'angry', 'قط': 'cat', 'قطة': 'cat', 'كلب': 'dog', 'حيوان': 'animal', 'طائر': 'bird', 'فراشة': 'butterfly', 'سمكة': 'fish', 'شمس': 'sun', 'قمر': 'moon', 'هلال': 'crescent', 'سحابة': 'cloud', 'مطر': 'rain', 'ثلج': 'snow', 'بحر': 'water wave', 'شجرة': 'tree', 'طعام': 'food', 'اكل': 'food', 'أكل': 'food', 'بيتزا': 'pizza', 'برجر': 'burger', 'قهوة': 'coffee hot beverage', 'شاي': 'tea', 'كيك': 'cake', 'كعكة': 'cake', 'حلوى': 'candy', 'فاكهة': 'fruit', 'تفاح': 'apple', 'موز': 'banana', 'عيد': 'party gift', 'ميلاد': 'birthday cake', 'هدية': 'gift', 'بالون': 'balloon', 'حفلة': 'party', 'رياضة': 'sport ball', 'كرة': 'ball', 'سيارة': 'car', 'طائرة': 'airplane', 'صاروخ': 'rocket', 'بيت': 'house', 'منزل': 'house', 'مسجد': 'mosque', 'كعبة': 'kaaba', 'رمضان': 'crescent lantern moon', 'فانوس': 'lantern', 'مال': 'money', 'فلوس': 'money', 'ذهب': 'gold', 'جوهرة': 'gem', 'ماسة': 'gem diamond', 'كاميرا': 'camera', 'هاتف': 'phone', 'موسيقى': 'music', 'يد': 'hand', 'إبهام': 'thumbs', 'تصفيق': 'clapping', 'دعاء': 'folded hands', 'قوة': 'flexed biceps', 'قبلة': 'kiss', 'علم': 'flag', 'صح': 'check', 'خطأ': 'cross', 'سؤال': 'question', 'ساعة': 'clock', 'كتاب': 'book', 'قلم': 'pencil', 'شبح': 'ghost', 'روبوت': 'robot', 'فضائي': 'alien', 'برق': 'lightning voltage', 'لمعة': 'sparkles', 'بريق': 'sparkles', 'كأس': 'trophy', 'ميدالية': 'medal', 'نظارة': 'sunglasses glasses', 'رجل': 'man', 'امرأة': 'woman', 'طفل': 'baby child', 'عائلة': 'family', 'نوم': 'sleep', 'مرض': 'sick', 'خوف': 'fear scream', 'تفكير': 'thinking', 'سر': 'shush', 'ماء': 'water droplet', 'زجاجة': 'bottle', 'جبل': 'mountain', 'صحراء': 'desert', 'جمل': 'camel', 'حصان': 'horse', 'أسد': 'lion', 'نمر': 'tiger', 'دب': 'bear', 'باندا': 'panda', 'يونيكورن': 'unicorn', 'قرد': 'monkey' };
+let stickerIdx = null;
+async function loadStickerIndex() {
+  if (stickerIdx) return stickerIdx;
+  try { const r = await fetch(new URL('data/stickers.json', document.baseURI)); stickerIdx = await r.json(); } catch { stickerIdx = []; }
+  return stickerIdx;
+}
+function searchStickers(q) {
+  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean).map((w) => AR_KEYS[w] || AR_KEYS[w.replace(/^ال/, '')] || w);
+  if (!words.length) return [];
+  const terms = words.join(' ').split(/\s+/);
+  return stickerIdx.filter((e) => terms.every((tm) => e[1].includes(tm)) || words.every((w) => w.split(' ').some((tm) => e[1].includes(tm)))).slice(0, 150);
+}
+function stickerPanel() {
+  const cat = S.stGroup || 'popular';
+  if (!stickerIdx) { loadStickerIndex().then(() => refreshPanel()); return [h('div', { class: 'note' }, t('Loading stickers…', 'جارٍ تحميل الملصقات…'))]; }
+  const inp = h('input', { class: 'field ssearch', type: 'search', placeholder: t('Search stickers (e.g. heart, قلب, fire)…', 'ابحث عن ملصق (مثل قلب، نار، تاج)…'), value: S.stQuery || '', dir: 'auto' });
+  let tmr = null;
+  inp.addEventListener('input', () => { clearTimeout(tmr); tmr = setTimeout(() => { S.stQuery = inp.value; const g = panelEl.querySelector('.sgrid'); if (g) g.replaceWith(grid()); }, 250); });
+  const grid = () => {
+    let list;
+    if (S.stQuery?.trim()) list = searchStickers(S.stQuery);
+    else if (cat === 'popular') list = ST_POPULAR.map((n) => stickerIdx.find((e) => e[0].startsWith(n + '/'))).filter(Boolean);
+    else if (cat === 'recent') list = (Settings.get('recentStickers') || []).map((pth) => stickerIdx.find((e) => e[0] === pth)).filter(Boolean);
+    else list = stickerIdx.filter((e) => e[2] === cat).slice(0, 400);
+    if (cat === 'emoji' && !S.stQuery?.trim()) return h('div', { class: 'stickers sgrid' }, ...Object.values(STICKERS).flat().map((e) => h('button', { onclick: () => { const L = newText(e); Object.assign(L, { font: 'emoji', fs: 0.2 }); addLayer(L); S.ltab = 'size'; renderTabs(); refreshPanel(); } }, e)));
+    if (!list.length) return h('div', { class: 'note sgrid' }, S.stQuery ? t('No stickers found — try another word.', 'لا توجد نتائج — جرّب كلمة أخرى.') : t('Stickers you add will appear here.', 'ستظهر هنا الملصقات التي تضيفها.'));
+    return h('div', { class: 'sgrid' }, ...list.map((e) => h('button', { class: 'sitem', title: e[0].split('/')[0], onclick: (ev) => addSticker(e, ev.currentTarget) }, h('img', { src: stickerUrl(e[0]), loading: 'lazy', alt: e[3] || '', onerror: (ev) => { ev.target.replaceWith(h('span', {}, e[3] || '?')); } }))));
+  };
+  return [h('div', { class: 'srow' }, ic('search'), inp),
+    h('div', { class: 'chips' }, ...ST_GROUPS.map(([id, em, en, ar]) => chip(em + ' ' + t(en, ar), cat === id && !S.stQuery?.trim(), () => { S.stGroup = id; S.stQuery = ''; refreshPanel(); }))),
+    grid(), h('div', { class: 'note' }, t('3D stickers by Microsoft Fluent Emoji (MIT). Internet needed the first time; after that they work offline.', 'ملصقات ثلاثية الأبعاد من Microsoft Fluent Emoji (رخصة MIT). تحتاج إنترنت أول مرة ثم تعمل بدون إنترنت.'))];
+}
+async function addSticker(e, btn) {
+  btn?.classList.add('busy');
+  try {
+    const r = await fetch(stickerUrl(e[0]), { mode: 'cors' }); if (!r.ok) throw new Error(r.status);
+    const blob = await r.blob();
+    await addPhotoLayer(new File([blob], 'sticker.png', { type: 'image/png' }), null, 0.32);
+    Settings.set('recentStickers', [e[0], ...(Settings.get('recentStickers') || []).filter((x) => x !== e[0])].slice(0, 40));
+  } catch (err) { toast(t('Could not download the sticker — check the internet connection', 'تعذر تنزيل الملصق — تحقق من الاتصال بالإنترنت')); }
+  finally { btn?.classList.remove('busy'); }
+}
+
+// ---------- background maker: cut the subject out, then put it on white / transparent / colour / blur / image
+async function backgroundMaker() {
+  const opts = [['white', t('White', 'أبيض'), '#ffffff'], ['none', t('Transparent', 'شفاف'), null], ['color', t('Color…', 'لون…'), null], ['blur', t('Blurred original', 'الأصل مموه'), null], ['image', t('Image…', 'صورة…'), null], ['black', t('Black', 'أسود'), '#000000']];
+  const d = dialog(t('Background', 'الخلفية'), h('div', { class: 'bgopts' }, ...opts.map(([id, label, col]) => h('button', { class: 'bgopt ' + id, onclick: () => { d.remove(); runBg(id, col); } }, h('i', { style: col ? { background: col } : {} }), label))), { el: h('div', { class: 'acts' }, h('button', { class: 'btn out', onclick: () => d.remove() }, t('Cancel', 'إلغاء'))) });
+}
+async function runBg(kind, col) {
+  const pick = (cb) => (kind === 'color' ? colorPicker('#4dd2ff', (c, e) => { if (e) cb(c); }) : cb(col));
+  const go = async (color, imgFile) => {
+    const prevKey = S.srcKey; const hadCut = S.session.cutKey === S.srcKey;
+    if (!hadCut) { const ok = await removeBackground(true); if (!ok) return; S.session.cutKey = S.srcKey; S.session.cutFrom = prevKey; }
+    const c = S.engine.canvas; const cv = S.params.canvas;
+    Object.assign(cv, { ratio: c.width / c.height, scale: 100, radius: 0, blur: false });
+    if (kind === 'none') cv.bg = 'none';
+    else if (kind === 'blur') { cv.bg = 'image'; cv.asset = S.session.cutFrom || prevKey; cv.blur = true; await ensureAssets(); }
+    else if (kind === 'image') { const key = 'asset_' + uid(); await Store.putBlob(key, imgFile); S.session.blobs.push(key); S.assets.set(key, await loadImage(imgFile)); cv.bg = 'image'; cv.asset = key; }
+    else { cv.bg = 'color'; cv.color = color; }
+    requestRender(); commit(); refreshPanel();
+    toast(kind === 'none' ? t('Transparent background — export as PNG to keep it', 'خلفية شفافة — صدّر بصيغة PNG للحفاظ عليها') : t('Background changed', 'تم تغيير الخلفية'));
+  };
+  if (kind === 'image') pickFile((f) => go(null, f)); else pick((c) => go(c));
+}
+
+// ---------- import a preset from a DNG / XMP / Lightroom file (crs: tags)
+function importPreset() {
+  const i = h('input', { type: 'file', accept: '.dng,.xmp,.xml,.lrtemplate,.jpg,.jpeg,image/*,application/octet-stream', style: { display: 'none' } });
+  i.onchange = async () => {
+    const f = i.files[0]; i.remove(); if (!f) return;
+    try {
+      const buf = new Uint8Array(await f.arrayBuffer()); let txt = '';
+      for (let k = 0; k < buf.length; k += 65536) txt += String.fromCharCode.apply(null, buf.subarray(k, k + 65536));
+      const st = txt.indexOf('<x:xmpmeta'); const en = txt.indexOf('</x:xmpmeta>', st);
+      const xmp = st >= 0 ? txt.slice(st, en > 0 ? en + 12 : undefined) : txt;
+      const np = xmpToParams(xmp); if (!np) throw new Error('none');
+      const name = (xmp.match(/crs:Name[^>]*?(?:="([^"]+)"|>\s*<rdf:Alt>\s*<rdf:li[^>]*>([^<]+))/) || [])[1] || f.name.replace(/\.[^.]+$/, '');
+      const keep = ['geometry', 'layers', 'canvas', 'heal', 'erase', 'warp', 'clone', 'masks'];
+      for (const k of keep) np[k] = clone(S.params[k]);
+      S.params = np; requestRender(); commit(); refreshPanel();
+      const save = await ask(t(`Preset “${name}” applied. Save it to My presets?`, `تم تطبيق الإعداد «${name}». حفظه في «إعداداتي»؟`));
+      if (save) { const list = JSON.parse(localStorage.getItem('lighta.presets') || '[]'); const pr = { id: 'u' + uid(), en: name, ar: name, params: clone(np) }; for (const k of keep) delete pr.params[k]; list.unshift(pr); localStorage.setItem('lighta.presets', JSON.stringify(list)); loadUserPresets(); refreshPanel(); }
+    } catch (e) { toast(t('No Lightroom settings were found in this file', 'لم يتم العثور على إعدادات لايت روم في هذا الملف')); }
+  };
+  document.body.append(i); i.click();
+}
+/** Maps Adobe Camera Raw / Lightroom XMP settings to Light A params. */
+function xmpToParams(x) {
+  const get = (k) => { const m = x.match(new RegExp('crs:' + k + '="([^"]*)"')) || x.match(new RegExp('<crs:' + k + '>([^<]*)</crs:' + k + '>')); return m ? m[1] : null; };
+  const num = (k, alt) => { let v = get(k); if (v == null && alt) v = get(alt); if (v == null) return null; const n = parseFloat(String(v).replace('+', '')); return isNaN(n) ? null : n; };
+  const p = defaultParams(); let n = 0; const cl = (v, a = -100, b = 100) => Math.max(a, Math.min(b, v));
+  const set = (o, k, v, f = (q) => q) => { if (v != null) { o[k] = f(v); n++; } };
+  set(p.light, 'exposure', num('Exposure2012', 'Exposure'), (v) => cl(v, -5, 5));
+  set(p.light, 'contrast', num('Contrast2012', 'Contrast'), cl); set(p.light, 'highlights', num('Highlights2012', 'HighlightRecovery'), (v) => cl(v));
+  set(p.light, 'shadows', num('Shadows2012', 'FillLight'), cl); set(p.light, 'whites', num('Whites2012'), cl); set(p.light, 'blacks', num('Blacks2012', 'Shadows'), cl);
+  const it = num('IncrementalTemperature'), ti = num('IncrementalTint'), tk = num('Temperature'), tt = num('Tint');
+  if (it != null) set(p.color, 'temp', it, cl); else if (tk != null) set(p.color, 'temp', tk, (v) => cl((v - 5500) / 45));
+  if (ti != null) set(p.color, 'tint', ti, cl); else if (tt != null) set(p.color, 'tint', tt, (v) => cl(v * 0.7));
+  if (it != null || tk != null) p.color.wb = 'custom';
+  set(p.color, 'vibrance', num('Vibrance'), cl); set(p.color, 'saturation', num('Saturation'), cl);
+  if (/crs:ConvertToGrayscale="True"|<crs:ConvertToGrayscale>True/.test(x)) { p.color.bw = true; n++; }
+  set(p.effects, 'clarity', num('Clarity2012', 'Clarity'), cl); set(p.effects, 'dehaze', num('Dehaze'), cl); set(p.effects, 'texture', num('Texture'), cl);
+  set(p.effects, 'vigAmount', num('PostCropVignetteAmount'), cl); set(p.effects, 'vigMidpoint', num('PostCropVignetteMidpoint'), (v) => cl(v, 0, 100)); set(p.effects, 'vigFeather', num('PostCropVignetteFeather'), (v) => cl(v, 0, 100));
+  set(p.effects, 'grainAmount', num('GrainAmount'), (v) => cl(v, 0, 100)); set(p.effects, 'grainSize', num('GrainSize'), (v) => cl(v, 0, 100));
+  set(p.detail, 'sharpen', num('Sharpness'), (v) => cl(v / 1.5, 0, 100)); set(p.detail, 'noise', num('LuminanceSmoothing'), (v) => cl(v, 0, 100));
+  const bands = ['Red', 'Orange', 'Yellow', 'Green', 'Aqua', 'Blue', 'Purple', 'Magenta'];
+  bands.forEach((b, i) => { set(p.mix.hue, i, num('HueAdjustment' + b), cl); set(p.mix.sat, i, num('SaturationAdjustment' + b), cl); set(p.mix.lum, i, num('LuminanceAdjustment' + b), cl); });
+  set(p.grading, 'shadowHue', num('ColorGradeShadowHue', 'SplitToningShadowHue'), (v) => cl(v, 0, 360)); set(p.grading, 'shadowSat', num('ColorGradeShadowSat', 'SplitToningShadowSaturation'), (v) => cl(v, 0, 100));
+  set(p.grading, 'highHue', num('ColorGradeHighlightHue', 'SplitToningHighlightHue'), (v) => cl(v, 0, 360)); set(p.grading, 'highSat', num('ColorGradeHighlightSat', 'SplitToningHighlightSaturation'), (v) => cl(v, 0, 100));
+  set(p.grading, 'midHue', num('ColorGradeMidtoneHue'), (v) => cl(v, 0, 360)); set(p.grading, 'midSat', num('ColorGradeMidtoneSat'), (v) => cl(v, 0, 100));
+  set(p.grading, 'balance', num('SplitToningBalance', 'ColorGradeBalance'), cl); set(p.grading, 'blending', num('ColorGradeBlending'), (v) => cl(v, 0, 100));
+  const curve = (k) => { const m = x.match(new RegExp('<crs:' + k + '>\\s*<rdf:Seq>([\\s\\S]*?)</rdf:Seq>')); if (!m) return null; const pts = [...m[1].matchAll(/<rdf:li>\s*([\d.]+)\s*,\s*([\d.]+)\s*<\/rdf:li>/g)].map((q) => [+q[1] / 255, +q[2] / 255]); return pts.length >= 2 && !(pts.length === 2 && pts[0][1] === 0 && pts[1][1] === 1) ? pts : null; };
+  for (const [k, c] of [['ToneCurvePV2012', 'master'], ['ToneCurvePV2012Red', 'red'], ['ToneCurvePV2012Green', 'green'], ['ToneCurvePV2012Blue', 'blue']]) { const pts = curve(k); if (pts) { p.curves[c] = pts; n++; } }
+  return n ? p : null;
+}
+
 function shapeGrid(onPick, cur) {
   return h('div', { class: 'shapes' }, ...SHAPES.map((sh) => {
     const c = h('canvas', { width: 88, height: 88 }); const x = c.getContext('2d'); x.translate(44, 44); x.fillStyle = '#c69cff'; x.fill(shapePath(x, sh, 60, sh === 'line' ? 8 : sh === 'arrow' ? 34 : 60), 'evenodd');
@@ -1273,9 +1756,12 @@ async function cutoutLayer(Ly) {
     const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(img, 0, 0, c.width, c.height);
     const res = sg.segment(c); const bg = res.confidenceMasks[0]; const mw = bg.width, mh = bg.height, data = bg.getAsFloat32Array();
     const mc = h('canvas'); mc.width = mw; mc.height = mh; const mx = mc.getContext('2d'); const mid = mx.createImageData(mw, mh);
-    for (let i = 0; i < mw * mh; i++) { mid.data[i * 4 + 3] = Math.round(Math.max(0, Math.min(1, ((1 - data[i]) - 0.35) / 0.3)) * 255); }
+    for (let i = 0; i < mw * mh; i++) { mid.data[i * 4] = Math.round((1 - data[i]) * 255); mid.data[i * 4 + 3] = 255; }
     res.close?.(); mx.putImageData(mid, 0, 0);
-    x.globalCompositeOperation = 'destination-in'; x.imageSmoothingQuality = 'high'; x.drawImage(mc, 0, 0, c.width, c.height);
+    const up = h('canvas'); up.width = c.width; up.height = c.height; const ux = up.getContext('2d', { willReadFrequently: true }); ux.imageSmoothingQuality = 'high'; ux.drawImage(mc, 0, 0, c.width, c.height);
+    const ud = ux.getImageData(0, 0, c.width, c.height).data; const a0 = new Float32Array(c.width * c.height); for (let i = 0; i < a0.length; i++) a0[i] = ud[i * 4] / 255;
+    const pix = x.getImageData(0, 0, c.width, c.height); const ref = refineAlpha(pix.data, c.width, c.height, a0);
+    for (let i = 0; i < ref.length; i++) pix.data[i * 4 + 3] = Math.round(pix.data[i * 4 + 3] * ref[i]); x.putImageData(pix, 0, 0);
     const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
     const key = 'asset_' + uid(); await Store.putBlob(key, blob); S.session.blobs.push(key); S.assets.set(key, await loadImage(blob));
     Ly.orig = Ly.orig || Ly.asset; Ly.asset = key; updLayer(true); refreshPanel(); b.close();
@@ -1352,7 +1838,7 @@ const PANELS = {
       list.append(h('button', { class: 'thumb' + (S.preset?.id === pr.id ? ' on' : ''), onclick: () => applyPreset(pr) }, img, h('span', {}, t(pr.en, pr.ar))));
       presetThumb(pr).then((u) => { img.src = u; });
     }
-    return [h('div', { class: 'chips' }, ...PRESET_CATEGORIES.map((x) => chip(t(x.en, x.ar), x.id === cat, () => { S.presetCat = x.id; refreshPanel(); }))), list,
+    return [h('div', { class: 'chips' }, chip(t('Import DNG / XMP', 'استيراد DNG / XMP'), false, () => importPreset(), 'upload'), ...PRESET_CATEGORIES.map((x) => chip(t(x.en, x.ar), x.id === cat, () => { S.presetCat = x.id; refreshPanel(); }))), list,
       S.preset ? slider(t('Amount', 'المقدار'), '', 0, 150, { zero: 100, get: () => S.presetAmt, set: (v, e) => { S.presetAmt = v; mixPreset(); if (e) commit(); } }) : null,
       S.preset ? h('div', { class: 'chips' }, chip(t('Remove preset', 'إزالة الإعداد'), false, () => { S.params = clone(S.presetBase); S.preset = null; S.presetBase = null; requestRender(); commit(); refreshPanel(); }, 'close')) : null];
   },
@@ -1728,6 +2214,7 @@ async function renderFull(maxDim, params = S.params) {
   const area = (md / Math.max(iw, ih)) ** 2 * iw * ih; if (area > 16e6) md = Math.floor(md * Math.sqrt(16e6 / area));
   let geo = applyHeal(buildGeoCanvas(img, params.geometry, md), params.heal);
   if (params.erase?.length) geo = eraseStage(geo, params.erase, [], 900);
+  if (params.clone?.length) geo = cloneStage(geo, params.clone, []);
   if (params.warp?.length) geo = applyWarp(geo, params.warp);
   const c = h('canvas'); const e = new Engine(c);
   e.setSource(geo); e.stats = S.engine?.stats;
@@ -1782,10 +2269,11 @@ async function exportImage() {
 async function adoptBlob(blob) {
   const key = S.session.id + '_' + uid();
   await Store.putBlob(key, blob); S.session.blobs.push(key);
-  pushSource(key, defaultParams());
+  const np = defaultParams(); np.layers = clone(S.params.layers); np.canvas = clone(S.params.canvas);
+  pushSource(key, np);
 }
 
-async function removeBackground() {
+async function removeBackground(quiet = false) {
   const b = busy(t('Removing background…', 'جارٍ إزالة الخلفية…'));
   try {
     await segmentSubject();
@@ -1797,11 +2285,46 @@ async function removeBackground() {
     const cr = S.params.geometry.crop; const sg = S.segCanvas; mx.imageSmoothingQuality = 'high';
     mx.drawImage(sg, cr.l * sg.width, cr.t * sg.height, (cr.r - cr.l) * sg.width, (cr.b - cr.t) * sg.height, 0, 0, m.width, m.height);
     const md = mx.getImageData(0, 0, m.width, m.height).data;
-    for (let i = 0; i < id.data.length; i += 4) { const a = Math.max(0, Math.min(1, (md[i] / 255 - 0.35) / 0.3)); id.data[i + 3] = Math.round(id.data[i + 3] * a); }
+    const alpha = new Float32Array(m.width * m.height); for (let i = 0; i < alpha.length; i++) alpha[i] = md[i * 4] / 255;
+    const ref = refineAlpha(id.data, c.width, c.height, alpha);
+    for (let i = 0; i < ref.length; i++) id.data[i * 4 + 3] = Math.round(id.data[i * 4 + 3] * ref[i]);
     x.putImageData(id, 0, 0);
     const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
-    await adoptBlob(blob); b.close(); toast(t('Background removed — export as PNG to keep transparency', 'تمت إزالة الخلفية — صدّر PNG للحفاظ على الشفافية'));
-  } catch (e) { b.close(); toast(e.message || String(e)); }
+    await adoptBlob(blob); b.close(); if (!quiet) toast(t('Background removed — export as PNG to keep transparency', 'تمت إزالة الخلفية — صدّر PNG للحفاظ على الشفافية'));
+    return true;
+  } catch (e) { b.close(); toast(e.message || String(e)); return false; }
+}
+/** Edge-aware matte refinement (guided filter on luminance, He et al. 2010): snaps the soft segmentation to real edges (hair, fingers). */
+function refineAlpha(rgba, W, H, a0) {
+  // work on a ≤1024 px grid for speed, then upsample the linear coefficients
+  const k = Math.min(1, 1024 / Math.max(W, H)); const w = Math.max(1, Math.round(W * k)), hh = Math.max(1, Math.round(H * k));
+  const I = new Float32Array(w * hh), P = new Float32Array(w * hh);
+  for (let y = 0; y < hh; y++) for (let x = 0; x < w; x++) {
+    const sx = Math.min(W - 1, Math.round(x / k)), sy = Math.min(H - 1, Math.round(y / k)); const j = (sy * W + sx) * 4, q = y * w + x;
+    I[q] = (0.299 * rgba[j] + 0.587 * rgba[j + 1] + 0.114 * rgba[j + 2]) / 255;
+    const v = Math.max(0, Math.min(1, (a0[sy * W + sx] - 0.3) / 0.4)); P[q] = v;
+  }
+  const r = Math.max(2, Math.round(Math.max(w, hh) / 120)), eps = 1e-3;
+  const box = (src) => { // separable box mean
+    const tmp = new Float32Array(w * hh), out = new Float32Array(w * hh);
+    for (let y = 0; y < hh; y++) { let s = 0; const o = y * w; for (let x = -r; x <= r; x++) s += src[o + Math.min(w - 1, Math.max(0, x))]; for (let x = 0; x < w; x++) { tmp[o + x] = s / (2 * r + 1); s += src[o + Math.min(w - 1, x + r + 1)] - src[o + Math.max(0, x - r)]; } }
+    for (let x = 0; x < w; x++) { let s = 0; for (let y = -r; y <= r; y++) s += tmp[Math.min(hh - 1, Math.max(0, y)) * w + x]; for (let y = 0; y < hh; y++) { out[y * w + x] = s / (2 * r + 1); s += tmp[Math.min(hh - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x]; } }
+    return out;
+  };
+  const mI = box(I), mP = box(P), II = new Float32Array(w * hh), IP = new Float32Array(w * hh);
+  for (let i = 0; i < II.length; i++) { II[i] = I[i] * I[i]; IP[i] = I[i] * P[i]; }
+  const mII = box(II), mIP = box(IP); const A = new Float32Array(w * hh), B = new Float32Array(w * hh);
+  for (let i = 0; i < A.length; i++) { const vI = mII[i] - mI[i] * mI[i], cIP = mIP[i] - mI[i] * mP[i]; A[i] = cIP / (vI + eps); B[i] = mP[i] - A[i] * mI[i]; }
+  const mA = box(A), mB = box(B);
+  const out = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) { const gy = Math.min(hh - 1, Math.floor(y * k)); for (let x = 0; x < W; x++) {
+    const gx = Math.min(w - 1, Math.floor(x * k)), g = gy * w + gx, j = (y * W + x) * 4;
+    const l = (0.299 * rgba[j] + 0.587 * rgba[j + 1] + 0.114 * rgba[j + 2]) / 255;
+    let v = mA[g] * l + mB[g]; const base = Math.max(0, Math.min(1, (a0[y * W + x] - 0.3) / 0.4));
+    v = Math.abs(base - 0.5) > 0.45 ? base * 0.7 + v * 0.3 : v; // keep solid interior / exterior solid
+    out[y * W + x] = Math.max(0, Math.min(1, (v - 0.04) / 0.92));
+  } }
+  return out;
 }
 
 function client() {
@@ -1869,4 +2392,4 @@ function renderSettings(fromEditor = false) {
 loadUserPresets();
 boot();
 // debugging / automation hook
-window.LightA = { S, requestRender, commit, selectTool, addMask, startPaint, movePaint, endPaint, refreshPanel, runAuto, applyPreset, PRESET_CATEGORIES, setMode, selectCTool, selectLayer, addLayer, newText, newShape, newImage, applyRemove, composeFull, renderFull, editText, colorPicker, drawLayersPreview, renderTabs };
+window.LightA = { drawOverlay, handlePts, maskHandles, xmpToParams, closeEditor, renderLayersPanelX: renderLayersPanel, fromCompUV, S, requestRender, commit, selectTool, addMask, startPaint, movePaint, endPaint, refreshPanel, runAuto, applyPreset, PRESET_CATEGORIES, setMode, selectCTool, selectLayer, addLayer, newText, newShape, newImage, applyRemove, composeFull, renderFull, editText, colorPicker, drawLayersPreview, renderTabs };

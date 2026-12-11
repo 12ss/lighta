@@ -26,6 +26,28 @@ function p(o) {
 const P = (id, en, ar, params) => ({ id, en, ar, params });
 const C = (id, en, ar, presets) => ({ id, en, ar, presets });
 export const PRESET_CATEGORIES = [
+        C("pro_filters", "Pro filters", "فلاتر احترافية", [
+            P("pf1", "Film", "فيلم", p({con: 8, curve: fade(0.07), sat: -8, grain: 22, temp: 6, grade: Grading({shadowHue: 200, shadowSat: 12, highHue: 42, highSat: 14}), vig: -12})),
+            P("pf2", "HDR", "HDR", p({hi: -70, sh: 60, wh: 15, bl: -15, clar: 35, tex: 25, vib: 22, dehaze: 10})),
+            P("pf3", "4K Ultra", "4K فائق الوضوح", p({tex: 40, clar: 22, sharpen: 55, dehaze: 8, vib: 12, con: 6})),
+            P("pf4", "Enhance", "تحسين", p({exp: 0.1, hi: -30, sh: 30, vib: 18, clar: 10, tex: 10, sharpen: 25})),
+            P("pf5", "Cool", "بارد", p({temp: -22, tint: -4, con: 8, grade: Grading({shadowHue: 215, shadowSat: 20, highHue: 200, highSat: 8})})),
+            P("pf6", "Black & Orange", "أسود وبرتقالي", p({con: 22, bl: -25, sat: -10, mixSat: [10, 40, -30, -100, -100, -100, -100, -60], mixHue: [0, 0, -20, 0, 0, 0, 0, 0], grade: Grading({shadowHue: 25, shadowSat: 10, highHue: 32, highSat: 20})})),
+            P("pf7", "Teal & Orange", "تيل وبرتقالي", p({con: 15, vib: 15, grade: Grading({shadowHue: 190, shadowSat: 28, highHue: 32, highSat: 26}), mixHue: [0, -6, -10, 25, 15, -10, 0, 0], mixSat: [5, 15, -10, -20, 10, 15, 0, 0]})),
+            P("pf8", "Cinematic", "سينمائي", p({exp: -0.1, con: 18, hi: -35, curve: fade(0.06), sat: -12, vig: -25, grade: Grading({shadowHue: 200, shadowSat: 22, highHue: 38, highSat: 18})})),
+            P("pf9", "Moody dark", "داكن درامي", p({exp: -0.35, con: 20, hi: -40, sh: -10, sat: -25, clar: 15, vig: -35, temp: -5})),
+            P("pf10", "Golden", "ذهبي", p({temp: 22, tint: 6, vib: 15, glow: 12, grade: Grading({highHue: 40, highSat: 28, midHue: 35, midSat: 10})})),
+            P("pf11", "Matte", "مطفي", p({curve: fade(0.12), con: -12, sat: -10, clar: 5})),
+            P("pf12", "Vintage", "قديم", p({curve: fade(0.1), temp: 15, tint: 8, sat: -25, grain: 30, vig: -30, grade: Grading({shadowHue: 40, shadowSat: 15})})),
+            P("pf13", "Noir", "نوار", p({bw: true, con: 40, bl: -30, clar: 25, grain: 15, vig: -30})),
+            P("pf14", "Soft B&W", "أبيض وأسود ناعم", p({bw: true, con: -5, curve: fade(0.06), sh: 20})),
+            P("pf15", "Vivid", "ألوان حية", p({vib: 45, sat: 12, con: 12, clar: 10, dehaze: 6})),
+            P("pf16", "Pastel", "باستيل", p({exp: 0.2, con: -20, sat: -18, tint: 8, curve: fade(0.08), hi: -20})),
+            P("pf17", "Night city", "ليل المدينة", p({temp: -15, tint: 10, con: 18, vib: 25, clar: 15, grade: Grading({shadowHue: 230, shadowSat: 25, highHue: 300, highSat: 12})})),
+            P("pf18", "Bright airy", "مشرق وخفيف", p({exp: 0.35, hi: -25, sh: 35, con: -10, vib: 8, temp: 4})),
+            P("pf19", "Portrait glow", "توهج البورتريه", p({retouch: Retouch({smoothSkin: 30, brightenSkin: 12}), glow: 15, temp: 6, hi: -20})),
+            P("pf20", "Sharp detail", "تفاصيل حادة", p({tex: 45, clar: 30, sharpen: 60, con: 8})),
+        ]),
         C("adaptive_portrait", "Adaptive: Portrait", "تكيفي: بورتريه", [
             P("ap1", "Polished", "مصقول", p({retouch: Retouch({smoothSkin: 35, evenTone: 20}), masks: [m("person", "Subject", LocalAdj({exposure: 0.15, shadows: 15}))]})),
             P("ap2", "Glow skin", "بشرة متوهجة", p({retouch: Retouch({smoothSkin: 40, brightenSkin: 20}), glow: 12, temp: 4})),

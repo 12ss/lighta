@@ -1,6 +1,111 @@
 // Generated from the Android PromptLibrary.kt — keep both in sync.
 export const PRO_SUFFIX = " Strict requirements: photorealistic result indistinguishable from a real photograph; preserve the exact identity, facial features, expression, body shape, pose and composition; keep original framing and aspect ratio; keep natural skin texture with visible pores (no plastic or waxy skin); no added text, logos, watermarks, borders or extra people; no AI artifacts, warped hands or distorted geometry; clean edges, accurate perspective, realistic shadows that match the light direction; high dynamic range without halos; 8-bit banding-free gradients.";
 export const PROMPT_CATEGORIES = [
+{
+ "id": "facesafe",
+ "en": "Pro (face kept)",
+ "ar": "احترافي (بدون تغيير الوجه)",
+ "prompts": [
+  {
+   "id": "fs1",
+   "en": "Full pro enhance (face kept)",
+   "ar": "تحسين احترافي شامل (بدون تغيير الوجه)",
+   "prompt": "Enhance this whole photo professionally: better light and color balance, clean sharp detail, tidy clothes with smooth natural fabric and no wrinkles or lint, neatly styled hair with flyaways tamed, groomed beard with clean natural edges, very slightly refined skin (keep pores and texture). Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs2",
+   "en": "Clothes & outfit polish",
+   "ar": "تحسين الملابس",
+   "prompt": "Make the clothes look premium: remove wrinkles, creases, stains and lint, enrich fabric texture and color, fix the fit and collar so the outfit looks freshly pressed and tailored. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs3",
+   "en": "Hair & beard grooming",
+   "ar": "تصفيف الشعر واللحية",
+   "prompt": "Groom the hair and beard: neat professional styling, tame flyaways and frizz, even beard line and density, crisp natural edges, natural shine — keep the same hairstyle, length and color. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs4",
+   "en": "Subtle skin refine",
+   "ar": "تحسين بشرة خفيف",
+   "prompt": "Refine the skin only slightly: reduce temporary blemishes, redness, shine and dark circles a little, even the tone gently while keeping real pores, freckles, moles and texture. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs5",
+   "en": "Studio lighting",
+   "ar": "إضاءة استوديو",
+   "prompt": "Soft professional studio lighting: soft key light at 45 degrees, gentle fill, subtle rim light, natural catchlights",
+   "engine": "relight"
+  },
+  {
+   "id": "fs6",
+   "en": "Golden hour light",
+   "ar": "إضاءة الغروب الذهبية",
+   "prompt": "Warm golden hour sunlight from the side, soft glow and gentle long shadows",
+   "engine": "relight"
+  },
+  {
+   "id": "fs7",
+   "en": "Better camera angle",
+   "ar": "زاوية تصوير أفضل",
+   "prompt": "Improve the camera perspective: correct lens distortion and tilt, straighten verticals and horizon, slightly more flattering eye-level angle and composition, as if shot with an 85mm portrait lens. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs8",
+   "en": "Pro background blur",
+   "ar": "تمويه خلفية احترافي",
+   "prompt": "Give the photo a professional shallow depth of field: keep the person tack sharp and blur the background with smooth creamy bokeh like f/1.4, accurate edges around hair. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs9",
+   "en": "Clean background",
+   "ar": "تنظيف الخلفية",
+   "prompt": "Clean up the background: remove clutter, people, signs and distractions, keep the location recognizable and natural, matching lighting and perspective. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs10",
+   "en": "Fix exposure & color",
+   "ar": "إصلاح التعريض والألوان",
+   "prompt": "Fix exposure and white balance: recover blown highlights, open up shadows, neutral accurate colors, natural contrast, low noise — like a properly exposed RAW file edited by a pro. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs11",
+   "en": "Formal suit look",
+   "ar": "مظهر رسمي ببدلة",
+   "prompt": "Dress the person in a well-fitted dark formal suit with a crisp white shirt, matching the original pose, body shape, lighting and perspective. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs12",
+   "en": "Magazine cover quality",
+   "ar": "جودة غلاف مجلة",
+   "prompt": "Retouch to magazine-cover quality: perfect lighting, rich color grading, polished clothes and hair, subtle dodge and burn for depth, crisp eyes — still realistic. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs13",
+   "en": "Smile & eyes (natural)",
+   "ar": "ابتسامة وعيون طبيعية",
+   "prompt": "Make the eyes look slightly brighter and clearer and whiten teeth a little, keep the same natural expression and smile. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  },
+  {
+   "id": "fs14",
+   "en": "Sharpen & upscale look",
+   "ar": "توضيح وكأنه 4K",
+   "prompt": "Make the photo look like a 4K original: remove blur, noise and compression artifacts, recover fine detail in hair, eyes and fabric, crisp but natural. Keep the person's face, identity, facial features, expression, skin tone, age and proportions exactly the same — do not change the face. Photorealistic, natural, high-end camera quality.",
+   "engine": "edit"
+  }
+ ]
+},
  {
   "id": "enhance",
   "en": "Pro enhance",

@@ -109,6 +109,15 @@ export class Magnific {
   relight(b64, prompt, s, sig) { return this.task('/v1/ai/image-relight', { image: b64, prompt, light_transfer_strength: 100, change_background: false, style: 'standard' }, s, sig); }
   style(b64, ref, strength, s, sig) { return this.task('/v1/ai/image-style-transfer', { image: b64, reference_image: ref, style_strength: strength, structure_strength: 60, is_portrait: false }, s, sig); }
   expand(b64, l, r, t, b, s, sig) { return this.task('/v1/ai/image-expand/flux-pro', { image: b64, left: l, right: r, top: t, bottom: b }, s, sig); }
+  /** Text-to-image. Optional fields (aspect_ratio / resolution / reference_images) are dropped and retried if the model rejects them. */
+  async generate(path, body, s, sig) {
+    try { return await this.task(path, body, s, sig); }
+    catch (e) {
+      if (!/HTTP (400|422)/.test(e.message)) throw e;
+      const b2 = { prompt: body.prompt }; if (body.reference_images) b2.reference_images = body.reference_images;
+      try { return await this.task(path, b2, s, sig); } catch (e2) { if (!/HTTP (400|422)/.test(e2.message) || !b2.reference_images) throw e2; return this.task(path, { prompt: body.prompt }, s, sig); }
+    }
+  }
   edit(b64, prompt, s, sig) { return this.task('/v1/ai/gemini-2-5-flash-image-preview', { prompt, reference_images: [b64] }, s, sig); }
 
   async test() {

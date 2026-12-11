@@ -25,9 +25,10 @@ export const defaultParams = () => ({
   canvas: { ratio: 0, bg: 'blur', color: '#ffffff', asset: null, scale: 100, radius: 0 },
   warp: [],
   erase: [],
+  clone: [],
 });
 /** Fills in fields missing from older saved sessions. */
-export const normParams = (p) => { const d = defaultParams(); const o = { ...d, ...(p || {}) }; for (const k of ['light', 'color', 'effects', 'grading', 'detail', 'optics', 'lensBlur', 'retouch', 'geometry', 'canvas']) o[k] = { ...d[k], ...(o[k] || {}) }; for (const k of ['layers', 'warp', 'erase', 'heal', 'masks']) if (!Array.isArray(o[k])) o[k] = []; return o; };
+export const normParams = (p) => { const d = defaultParams(); const o = { ...d, ...(p || {}) }; for (const k of ['light', 'color', 'effects', 'grading', 'detail', 'optics', 'lensBlur', 'retouch', 'geometry', 'canvas']) o[k] = { ...d[k], ...(o[k] || {}) }; for (const k of ['layers', 'warp', 'erase', 'heal', 'masks', 'clone']) if (!Array.isArray(o[k])) o[k] = []; return o; };
 
 export const clone = (o) => JSON.parse(JSON.stringify(o));
 

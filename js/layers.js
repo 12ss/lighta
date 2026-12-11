@@ -65,11 +65,12 @@ export function compLayout(pw, ph, cv) {
 }
 export function drawBackground(x, L, cv, photo, assets) {
   if (!cv || !cv.ratio) return;
+  if (cv.bg === 'none') return;
   if (cv.bg === 'color') { x.fillStyle = cv.color; x.fillRect(0, 0, L.W, L.H); return; }
   const img = cv.bg === 'image' && cv.asset ? assets.get(cv.asset) : photo;
   if (!img) { x.fillStyle = '#000'; x.fillRect(0, 0, L.W, L.H); return; }
   const iw = img.width, ih = img.height, k = Math.max(L.W / iw, L.H / ih);
-  if (cv.bg === 'blur' || (cv.bg === 'image' && !cv.asset)) {
+  if (cv.bg === 'blur' || (cv.bg === 'image' && (!cv.asset || cv.blur))) {
     // cheap, portable blur: draw tiny, then upscale with smoothing (twice)
     const t = document.createElement('canvas'); t.width = 24; t.height = Math.max(1, Math.round(24 * L.H / L.W));
     const tx = t.getContext('2d'); tx.imageSmoothingQuality = 'high'; tx.drawImage(img, (L.W - iw * k) / 2 * (t.width / L.W), (L.H - ih * k) / 2 * (t.height / L.H), iw * k * t.width / L.W, ih * k * t.height / L.H);
@@ -84,7 +85,7 @@ export function drawBackground(x, L, cv, photo, assets) {
 export function drawPhoto(x, L, cv, photo) {
   x.save();
   if (cv?.ratio && cv.radius) { const r = cv.radius / 100 * Math.min(L.w, L.h) / 2; x.beginPath(); rrect(x, L.x, L.y, L.w, L.h, r); x.clip(); }
-  if (cv?.ratio && cv.bg !== 'blur') { x.shadowColor = 'rgba(0,0,0,0.25)'; x.shadowBlur = L.W * 0.02; }
+  if (cv?.ratio && cv.bg !== 'blur' && cv.bg !== 'none' && (cv.scale ?? 100) < 100) { x.shadowColor = 'rgba(0,0,0,0.25)'; x.shadowBlur = L.W * 0.02; }
   x.imageSmoothingQuality = 'high'; x.drawImage(photo, L.x, L.y, L.w, L.h);
   x.restore();
 }
@@ -99,7 +100,7 @@ export function textCanvas(Ly, W) {
   const fs = Math.max(4, Ly.fs * W);
   const font = `${Ly.italic ? 'italic ' : ''}${Ly.bold ? '700 ' : ''}${fs}px ${fontFamily(Ly.font)}`;
   let ready = true; try { ready = document.fonts.check(font, Ly.text || 'a'); } catch {}
-  const key = JSON.stringify([Ly.text, Ly.font, Ly.fs, Ly.color, Ly.grad, Ly.align, Ly.bold, Ly.italic, Ly.letter, Ly.line, Ly.bend, Ly.highlight, Ly.stroke, Math.round(W), ready]);
+  const key = JSON.stringify([Ly.text, Ly.font, Ly.fs, Ly.color, Ly.grad, Ly.align, Ly.bold, Ly.italic, Ly.letter, Ly.line, Ly.bend, Ly.highlight, Ly.stroke, Ly.spans, Math.round(W), ready]);
   const hit = textCache.get(Ly.id); if (hit && hit.key === key) return hit.c;
   const m = document.createElement('canvas').getContext('2d'); m.font = font;
   const ls = (Ly.letter || 0) / 100 * fs; if ('letterSpacing' in m) m.letterSpacing = ls + 'px';
@@ -128,6 +129,20 @@ export function textCanvas(Ly, W) {
     const g = x.createLinearGradient(cw / 2 - dx, ch / 2 - dy, cw / 2 + dx, ch / 2 + dy); g.addColorStop(0, Ly.grad.c1); g.addColorStop(1, Ly.grad.c2); x.fillStyle = g;
   } else x.fillStyle = Ly.color;
   lines.forEach((l, i) => x.fillText(l, ax(i), ly(i)));
+  // rich text: coloured ranges — the whole line is redrawn in the span colour and clipped to the range, so Arabic shaping is kept
+  if (Ly.spans?.length) {
+    let off = 0;
+    lines.forEach((l, i) => {
+      const s0 = off, s1 = off + l.length; off = s1 + 1;
+      const rtl = /[\u0590-\u08FF\uFB1D-\uFEFC]/.test(l); const left = ax(i) - widths[i] / 2, right = ax(i) + widths[i] / 2;
+      for (const sp of Ly.spans) {
+        const a = Math.max(sp.s, s0), b = Math.min(sp.e, s1); if (b <= a) continue;
+        const wa = x.measureText(l.slice(0, a - s0)).width, wb = x.measureText(l.slice(0, b - s0)).width;
+        const x0 = rtl ? right - wb : left + wa, x1 = rtl ? right - wa : left + wb;
+        x.save(); x.beginPath(); x.rect(x0 - 0.5, ly(i) - lh / 2, x1 - x0 + 1, lh); x.clip(); x.fillStyle = sp.color; x.fillText(l, ax(i), ly(i)); x.restore();
+      }
+    });
+  }
   if (Ly.bend) c = bendCanvas(c, Ly.bend);
   textCache.set(Ly.id, { key, c });
   return c;
@@ -181,55 +196,111 @@ export function rrect(p, x, y, w, h, r) {
 }
 
 // ------------------------------------------------------------------ drawing layer
+// Brushes: pen, marker, neon, spray, dotted, calligraphy, highlighter, mosaic (pixelates what is under it).
+export const BRUSHES = [['pen', 'Pen', 'قلم'], ['marker', 'Marker', 'ماركر'], ['neon', 'Neon', 'نيون'], ['spray', 'Spray', 'بخاخ'], ['dotted', 'Dotted', 'منقط'], ['calligraphy', 'Calligraphy', 'خط عربي'], ['highlighter', 'Highlighter', 'هايلايتر'], ['mosaic', 'Mosaic', 'موزاييك']];
+let layerBase = null, layerBaseVer = 0; // composed background + photo, for mosaic strokes
+export function setLayerBase(c) { if (c !== layerBase) { layerBase = c; layerBaseVer++; } }
+const pixCache = { ver: -1, cell: 0, W: 0, c: null };
+function pixelated(W, H, cell) {
+  if (!layerBase) return null;
+  if (pixCache.ver === layerBaseVer && pixCache.cell === cell && pixCache.W === W && pixCache.c) return pixCache.c;
+  const sw = Math.max(1, Math.round(W / cell)), sh = Math.max(1, Math.round(H / cell));
+  const t = document.createElement('canvas'); t.width = sw; t.height = sh; const tx = t.getContext('2d'); tx.imageSmoothingQuality = 'medium'; tx.drawImage(layerBase, 0, 0, sw, sh);
+  const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d'); x.imageSmoothingEnabled = false; x.drawImage(t, 0, 0, W, H);
+  Object.assign(pixCache, { ver: layerBaseVer, cell, W, c }); return c;
+}
+let rngSeed = 1; const rnd = () => { rngSeed = (rngSeed * 16807) % 2147483647; return rngSeed / 2147483647; };
+/** Draws one stroke path (pts in 0..1 of W,H) on ctx with the brush style. */
+export function strokeBrush(tx, s, W, H, idx = 0) {
+  const sz = Math.max(1, s.size * W), b = s.brush || 'pen';
+  const P = []; for (let i = 0; i < s.pts.length; i += 2) P.push([s.pts[i] * W, s.pts[i + 1] * H]);
+  const line = () => { tx.beginPath(); P.forEach(([px, py], i) => (i ? tx.lineTo(px, py) : tx.moveTo(px, py))); if (P.length === 1) tx.lineTo(P[0][0] + 0.01, P[0][1]); tx.stroke(); };
+  tx.lineCap = 'round'; tx.lineJoin = 'round'; tx.strokeStyle = s.color; tx.fillStyle = s.color; tx.lineWidth = sz; tx.setLineDash([]);
+  if (b === 'pen' || b === 'mosaic') {
+    const soft = (1 - (s.hard ?? 85) / 100) * sz * 0.6; const off = soft > 0.5 ? 100000 : 0;
+    if (off) { tx.shadowColor = b === 'mosaic' ? '#fff' : s.color; tx.shadowBlur = soft; tx.shadowOffsetX = off; tx.lineWidth = Math.max(1, sz - soft); }
+    if (b === 'mosaic') { tx.strokeStyle = '#fff'; tx.fillStyle = '#fff'; }
+    tx.beginPath(); P.forEach(([px, py], i) => (i ? tx.lineTo(px - off, py) : tx.moveTo(px - off, py)));
+    if (P.length === 1) { tx.arc(P[0][0] - off, P[0][1], tx.lineWidth / 2, 0, Math.PI * 2); tx.fill(); } else tx.stroke();
+    tx.shadowColor = 'transparent'; tx.shadowBlur = 0; tx.shadowOffsetX = 0;
+  } else if (b === 'marker') { tx.lineCap = 'square'; tx.globalAlpha = 0.75; line(); tx.globalAlpha = 1; }
+  else if (b === 'highlighter') { tx.lineCap = 'butt'; tx.lineWidth = sz * 1.4; tx.globalAlpha = 0.42; line(); tx.globalAlpha = 1; }
+  else if (b === 'dotted') { tx.setLineDash([0.01, sz * 1.7]); line(); tx.setLineDash([]); }
+  else if (b === 'neon') {
+    tx.shadowColor = s.color; tx.shadowBlur = sz * 1.6; tx.lineWidth = sz * 0.9; line(); line();
+    tx.shadowBlur = sz * 0.4; tx.strokeStyle = '#ffffff'; tx.lineWidth = Math.max(1, sz * 0.32); line(); tx.shadowColor = 'transparent'; tx.shadowBlur = 0;
+  } else if (b === 'spray') {
+    rngSeed = 1 + idx * 7919; const r = sz * 0.9; const dens = Math.max(6, Math.round(sz / 2));
+    const dab = (cx, cy) => { for (let k = 0; k < dens; k++) { const a = rnd() * 6.283, d = Math.sqrt(rnd()) * r; tx.beginPath(); tx.arc(cx + Math.cos(a) * d, cy + Math.sin(a) * d, Math.max(0.6, sz * 0.045), 0, 6.283); tx.fill(); } };
+    for (let i = 0; i < P.length; i++) { if (i === 0) { dab(...P[0]); continue; } const [ax, ay] = P[i - 1], [bx, by] = P[i]; const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (r * 0.5))); for (let k = 1; k <= n; k++) dab(ax + (bx - ax) * k / n, ay + (by - ay) * k / n); }
+  } else if (b === 'calligraphy') {
+    const nx = Math.cos(-Math.PI / 4) * sz / 2, ny = Math.sin(-Math.PI / 4) * sz / 2;
+    tx.lineWidth = Math.max(1, sz * 0.12);
+    for (let i = 0; i < P.length; i++) { const [ax, ay] = P[Math.max(0, i - 1)], [bx, by] = P[i]; tx.beginPath(); tx.moveTo(ax + nx, ay + ny); tx.lineTo(bx + nx, by + ny); tx.lineTo(bx - nx, by - ny); tx.lineTo(ax - nx, ay - ny); tx.closePath(); tx.fill(); tx.stroke(); }
+  }
+}
 export function drawStrokes(Ly, W, H) {
   const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(W)); c.height = Math.max(1, Math.round(H));
   const x = c.getContext('2d');
   const tmp = document.createElement('canvas'); tmp.width = c.width; tmp.height = c.height; const tx = tmp.getContext('2d');
-  for (const s of Ly.strokes) {
-    const sz = s.size * W; tx.clearRect(0, 0, tmp.width, tmp.height);
-    tx.lineCap = 'round'; tx.lineJoin = 'round'; tx.strokeStyle = s.color; tx.fillStyle = s.color; tx.lineWidth = sz;
-    const soft = (1 - s.hard / 100) * sz * 0.6;
-    // soft edge via an offset shadow (portable, works on iOS Safari)
-    const off = soft > 0.5 ? 100000 : 0;
-    if (off) { tx.shadowColor = s.color; tx.shadowBlur = soft; tx.shadowOffsetX = off; tx.lineWidth = Math.max(1, sz - soft); }
-    tx.beginPath();
-    for (let i = 0; i < s.pts.length; i += 2) { const px = s.pts[i] * W - off, py = s.pts[i + 1] * H; i ? tx.lineTo(px, py) : tx.moveTo(px, py); }
-    if (s.pts.length <= 2) { tx.arc(s.pts[0] * W - off, s.pts[1] * H, tx.lineWidth / 2, 0, Math.PI * 2); tx.fill(); } else tx.stroke();
-    tx.shadowColor = 'transparent'; tx.shadowBlur = 0; tx.shadowOffsetX = 0;
-    x.globalAlpha = s.opacity / 100; x.globalCompositeOperation = s.erase ? 'destination-out' : 'source-over';
+  Ly.strokes.forEach((s, idx) => {
+    tx.globalCompositeOperation = 'source-over'; tx.clearRect(0, 0, tmp.width, tmp.height);
+    strokeBrush(tx, s, W, H, idx);
+    if (s.brush === 'mosaic' && !s.erase) { const px = pixelated(c.width, c.height, Math.max(6, Math.round(s.size * W * 0.9))); if (px) { tx.globalCompositeOperation = 'source-in'; tx.drawImage(px, 0, 0); tx.globalCompositeOperation = 'source-over'; } }
+    x.globalAlpha = (s.opacity ?? 100) / 100; x.globalCompositeOperation = s.erase ? 'destination-out' : 'source-over';
     x.drawImage(tmp, 0, 0);
-  }
+  });
   return c;
+}
+
+// ------------------------------------------------------------------ per-layer adjustments (brightness, contrast, saturation, hue, warmth)
+export const hasAdj = (a) => !!a && ['bright', 'contrast', 'sat', 'hue', 'temp'].some((k) => Math.abs(a[k] || 0) > 0.5);
+export function adjustCanvas(c, a) {
+  const x = c.getContext('2d', { willReadFrequently: true }); const id = x.getImageData(0, 0, c.width, c.height); const d = id.data;
+  const br = (a.bright || 0) / 100 * 0.6, ct = 1 + (a.contrast || 0) / 100, st = 1 + (a.sat || 0) / 100, tp = (a.temp || 0) / 100 * 40;
+  const hr = (a.hue || 0) * Math.PI / 180, cs = Math.cos(hr), sn = Math.sin(hr);
+  // hue rotation matrix (luma preserving)
+  const m = [0.213 + cs * 0.787 - sn * 0.213, 0.715 - cs * 0.715 - sn * 0.715, 0.072 - cs * 0.072 + sn * 0.928,
+    0.213 - cs * 0.213 + sn * 0.143, 0.715 + cs * 0.285 + sn * 0.140, 0.072 - cs * 0.072 - sn * 0.283,
+    0.213 - cs * 0.213 - sn * 0.787, 0.715 - cs * 0.715 + sn * 0.715, 0.072 + cs * 0.928 + sn * 0.072];
+  const doHue = Math.abs(a.hue || 0) > 0.5;
+  for (let i = 0; i < d.length; i += 4) {
+    if (!d[i + 3]) continue;
+    let r = d[i], g = d[i + 1], b = d[i + 2];
+    if (doHue) { const R = r * m[0] + g * m[1] + b * m[2], G = r * m[3] + g * m[4] + b * m[5], B = r * m[6] + g * m[7] + b * m[8]; r = R; g = G; b = B; }
+    r += tp; b -= tp;
+    if (br) { r += (br > 0 ? (255 - r) : r) * br; g += (br > 0 ? (255 - g) : g) * br; b += (br > 0 ? (255 - b) : b) * br; }
+    r = (r - 128) * ct + 128; g = (g - 128) * ct + 128; b = (b - 128) * ct + 128;
+    const l = 0.299 * r + 0.587 * g + 0.114 * b; r = l + (r - l) * st; g = l + (g - l) * st; b = l + (b - l) * st;
+    d[i] = r; d[i + 1] = g; d[i + 2] = b;
+  }
+  x.putImageData(id, 0, 0); return c;
 }
 
 // ------------------------------------------------------------------ layer geometry + rendering
 /** Size of a layer in composed-canvas pixels. */
 export function layerSize(Ly, W, H, assets) {
-  if (Ly.type === 'text') { const c = textCanvas(Ly, W); return [c.width, c.height]; }
-  if (Ly.type === 'image') { const w = Ly.w * W; const a = Ly.aspect || (assets?.get(Ly.asset) ? assets.get(Ly.asset).height / assets.get(Ly.asset).width : 1); return [w, w * a]; }
+  if (Ly.type === 'text') { const c = textCanvas(Ly, W); return [c.width * (Ly.sx || 1), c.height * (Ly.sy || 1)]; }
+  if (Ly.type === 'image') { const w = Ly.w * W; const a = Ly.aspect || (assets?.get(Ly.asset) ? assets.get(Ly.asset).height / assets.get(Ly.asset).width : 1); return [w, w * a * (Ly.sy || 1)]; }
   if (Ly.type === 'shape') return [Ly.w * W, Ly.h * W];
   return [W, H];
 }
-const drawCache = new Map();
-export function renderLayer(x, Ly, W, H, assets) {
-  if (Ly.hidden) return;
-  const [lw, lh] = layerSize(Ly, W, H, assets);
-  x.save();
-  x.globalAlpha = (Ly.opacity ?? 100) / 100; x.globalCompositeOperation = Ly.blend || 'source-over';
-  if (Ly.type === 'draw') {
-    const key = JSON.stringify([Ly.strokes.length, Ly.strokes.at(-1)?.pts.length, Math.round(W), Math.round(H), Ly.strokes.at(-1)?.color, Ly.strokes.at(-1)?.size]);
-    let e = drawCache.get(Ly.id); if (!e || e.key !== key || e.n !== Ly.strokes) { e = { key, n: Ly.strokes, c: drawStrokes(Ly, W, H) }; drawCache.set(Ly.id, e); }
-    applyShadow(x, Ly, W); x.drawImage(e.c, 0, 0); x.restore(); return;
-  }
-  x.translate(Ly.x * W, Ly.y * H); x.rotate((Ly.rot || 0) * Math.PI / 180); x.scale(Ly.flipX ? -1 : 1, Ly.flipY ? -1 : 1);
-  applyShadow(x, Ly, W);
-  if (Ly.type === 'text') x.drawImage(textCanvas(Ly, W), -lw / 2, -lh / 2);
+/** Draws the layer's own pixels centred on (0,0), size lw×lh (no transform, shadow or opacity). */
+function drawContent(x, Ly, lw, lh, W, assets) {
+  if (Ly.type === 'text') x.drawImage(textCanvas(Ly, W), -lw / 2, -lh / 2, lw, lh);
   else if (Ly.type === 'image') {
     const img = assets?.get(Ly.asset);
     if (img) {
-      if (Ly.radius) { x.save(); const p = new Path2D(); rrect(p, -lw / 2, -lh / 2, lw, lh, Ly.radius / 100 * Math.min(lw, lh) / 2); x.clip(p); x.drawImage(img, -lw / 2, -lh / 2, lw, lh); x.restore(); }
-      else x.drawImage(img, -lw / 2, -lh / 2, lw, lh);
-      if (Ly.border?.on) { x.shadowColor = 'transparent'; const bw = Ly.border.width / 100 * Math.min(lw, lh) * 0.1; x.lineWidth = bw; x.strokeStyle = Ly.border.color; const p = new Path2D(); rrect(p, -lw / 2 + bw / 2, -lh / 2 + bw / 2, lw - bw, lh - bw, Ly.radius / 100 * Math.min(lw, lh) / 2); x.stroke(p); }
+      const rad = (Ly.radius || 0) / 100 * Math.min(lw, lh) / 2;
+      let clip = null;
+      if (Ly.clipShape) clip = shapePath(x, Ly.clipShape, lw, lh); else if (rad) { clip = new Path2D(); rrect(clip, -lw / 2, -lh / 2, lw, lh, rad); }
+      x.imageSmoothingQuality = 'high';
+      if (clip) { x.save(); x.clip(clip, 'evenodd'); x.drawImage(img, -lw / 2, -lh / 2, lw, lh); x.restore(); } else x.drawImage(img, -lw / 2, -lh / 2, lw, lh);
+      if (Ly.border?.on) {
+        const sc = x.shadowColor; x.shadowColor = 'transparent'; const bw = Ly.border.width / 100 * Math.min(lw, lh) * 0.1; x.lineWidth = bw; x.strokeStyle = Ly.border.color;
+        let p; if (Ly.clipShape) { p = shapePath(x, Ly.clipShape, lw - bw, lh - bw); } else { p = new Path2D(); rrect(p, -lw / 2 + bw / 2, -lh / 2 + bw / 2, lw - bw, lh - bw, rad); }
+        x.stroke(p); x.shadowColor = sc;
+      }
     } else { x.fillStyle = 'rgba(128,128,128,0.4)'; x.fillRect(-lw / 2, -lh / 2, lw, lh); }
   } else if (Ly.type === 'shape') {
     const p = shapePath(x, Ly.shape, lw, lh);
@@ -239,13 +310,54 @@ export function renderLayer(x, Ly, W, H, assets) {
     }
     if (Ly.outline?.on) { if (Ly.fillOn !== false) x.shadowColor = 'transparent'; x.lineWidth = Ly.outline.width / 100 * Math.min(lw, lh) * 0.12; x.strokeStyle = Ly.outline.color; x.lineJoin = 'round'; x.stroke(p); }
   }
+}
+/** Layer-local eraser / restore strokes: pts are in −0.5..0.5 of the layer box, size is a fraction of its longest side. */
+export function applyLayerMask(c, strokes, lw, lh, pad) {
+  if (!strokes?.length) return c;
+  const m = document.createElement('canvas'); m.width = c.width; m.height = c.height; const mx = m.getContext('2d');
+  mx.fillStyle = '#fff'; mx.fillRect(0, 0, m.width, m.height);
+  const L = Math.max(lw, lh);
+  for (const s of strokes) {
+    const pts = []; for (let i = 0; i < s.pts.length; i += 2) pts.push((pad + (s.pts[i] + 0.5) * lw) / m.width, (pad + (s.pts[i + 1] + 0.5) * lh) / m.height);
+    mx.globalCompositeOperation = s.erase === false ? 'source-over' : 'destination-out';
+    strokeBrush(mx, { pts, size: s.size * L / m.width, color: '#fff', hard: s.hard ?? 80, brush: 'pen' }, m.width, m.height);
+  }
+  const x = c.getContext('2d'); x.globalCompositeOperation = 'destination-in'; x.drawImage(m, 0, 0); x.globalCompositeOperation = 'source-over';
+  return c;
+}
+const contentCache = new Map();
+function contentCanvas(Ly, lw, lh, W, assets) {
+  const pad = Math.ceil(Math.max(2, (Ly.outline?.on ? Ly.outline.width / 100 * Math.min(lw, lh) * 0.12 : 0)));
+  const key = JSON.stringify([Ly.type, Ly.text, Ly.font, Ly.fs, Ly.color, Ly.grad, Ly.spans, Ly.asset, Ly.shape, Ly.clipShape, Ly.radius, Ly.border, Ly.outline, Ly.fillOn, Ly.adj, Ly.mask?.length, Ly.mask?.at(-1)?.pts.length, Math.round(lw), Math.round(lh), Ly.bend, Ly.stroke, Ly.highlight, Ly.letter, Ly.line, Ly.align, Ly.bold, Ly.italic, assets?.has(Ly.asset)]);
+  const hit = contentCache.get(Ly.id); if (hit && hit.key === key && hit.m === Ly.mask) return hit;
+  const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(lw + 2 * pad)); c.height = Math.max(1, Math.ceil(lh + 2 * pad));
+  const x = c.getContext('2d'); x.translate(c.width / 2, c.height / 2); drawContent(x, Ly, lw, lh, W, assets);
+  if (hasAdj(Ly.adj)) adjustCanvas(c, Ly.adj);
+  applyLayerMask(c, Ly.mask, lw, lh, pad);
+  const e = { key, m: Ly.mask, c, pad }; contentCache.set(Ly.id, e); return e;
+}
+const drawCache = new Map();
+export function renderLayer(x, Ly, W, H, assets) {
+  if (Ly.hidden) return;
+  const [lw, lh] = layerSize(Ly, W, H, assets);
+  x.save();
+  x.globalAlpha = (Ly.opacity ?? 100) / 100; x.globalCompositeOperation = Ly.blend || 'source-over';
+  if (Ly.type === 'draw') {
+    const last = Ly.strokes.at(-1);
+    const key = JSON.stringify([Ly.strokes.length, last?.pts.length, Math.round(W), Math.round(H), last?.color, last?.size, last?.brush, Ly.strokes.some((s) => s.brush === 'mosaic') ? layerBaseVer : 0]);
+    let e = drawCache.get(Ly.id); if (!e || e.key !== key || e.n !== Ly.strokes) { e = { key, n: Ly.strokes, c: drawStrokes(Ly, W, H) }; drawCache.set(Ly.id, e); }
+    applyShadow(x, Ly, W); x.drawImage(e.c, 0, 0); x.restore(); return;
+  }
+  x.translate(Ly.x * W, Ly.y * H); x.rotate((Ly.rot || 0) * Math.PI / 180); x.scale(Ly.flipX ? -1 : 1, Ly.flipY ? -1 : 1);
+  applyShadow(x, Ly, W);
+  if (Ly.mask?.length || hasAdj(Ly.adj)) { const e = contentCanvas(Ly, lw, lh, W, assets); x.drawImage(e.c, -lw / 2 - e.pad, -lh / 2 - e.pad); }
+  else drawContent(x, Ly, lw, lh, W, assets);
   x.restore();
 }
 function applyShadow(x, Ly, W) {
   const s = Ly.shadow; if (!s?.on) return;
   const a = (s.angle ?? 45) * Math.PI / 180, d = (s.dist ?? 20) / 100 * W * 0.04;
   x.shadowColor = hex2rgba(s.color || '#000000', (s.opacity ?? 60) / 100); x.shadowBlur = (s.blur ?? 30) / 100 * W * 0.04;
-  // shadow offsets are in device space: rotate back so the light direction stays fixed
   x.shadowOffsetX = Math.cos(a) * d; x.shadowOffsetY = Math.sin(a) * d;
 }
 export function drawLayers(x, W, H, layers, assets, skipId) {
